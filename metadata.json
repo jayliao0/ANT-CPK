@@ -1,0 +1,8 @@
+{
+  "name": "Remix Ant_CPK_Test Results Table_FINAL1128",
+  "description": "A spreadsheet-style data table for RF test execution results.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
