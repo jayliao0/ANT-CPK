@@ -683,7 +683,7 @@ export default function WifiSettingView({
       } else {
         setBoundHandleName("");
       }
-      const cached = getCachedFolderFiles("wifi", Boolean(localConfig.autoFolder?.includeSubfolders));
+      const cached = getCachedFolderFiles("wifi", localConfig.autoFolder?.includeSubfolders !== false);
       if (cached) {
         setCachedFolderInfo({ folderName: cached.folderName, count: cached.files.length });
       } else {
@@ -1676,6 +1676,10 @@ export default function WifiSettingView({
                   <CheckCircle2 size={12} />
                   已暫存資料夾：{cachedFolderInfo.folderName}（{cachedFolderInfo.count} 個檔案）
                 </span>
+              ) : localConfig.autoFolder?.folderPath?.trim() ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-300">
+                  僅填寫文字路徑，請點「選擇資料夾」授權存取
+                </span>
               ) : (
                 <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-gray-100 text-gray-500 border border-gray-200">
                   尚未綁定瀏覽器資料夾
@@ -1752,7 +1756,7 @@ export default function WifiSettingView({
               <label className="flex items-center gap-1.5 cursor-pointer select-none pt-2">
                 <input
                   type="checkbox"
-                  checked={Boolean(localConfig.autoFolder?.includeSubfolders)}
+                  checked={localConfig.autoFolder?.includeSubfolders !== false}
                   onChange={(e) => handleAutoFolderChange({ includeSubfolders: e.target.checked })}
                   className="w-3.5 h-3.5 text-emerald-600 rounded border-gray-300 accent-emerald-600 cursor-pointer"
                 />

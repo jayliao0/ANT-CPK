@@ -28,7 +28,7 @@ export interface AutoFolderConfig {
 export const defaultAutoFolderConfig: AutoFolderConfig = {
   enabled: false,
   folderPath: "",
-  includeSubfolders: false,
+  includeSubfolders: true,
   skipDuplicates: true,
   autoPollSeconds: 0,
 };
@@ -66,10 +66,33 @@ function openHandlesDb(): Promise<IDBDatabase> {
   });
 }
 
+// Synchronous in-memory cache of persisted DirectoryHandles so click handlers never lose Chromium user activation waiting on IndexedDB
+const inMemoryHandles = new Map<"lte" | "wifi", DirectoryHandleLike>();
+let handlesPreloaded = false;
+
+export function getCachedDirectoryHandleSync(
+  modeKey: "lte" | "wifi"
+): DirectoryHandleLike | null {
+  return inMemoryHandles.get(modeKey) || null;
+}
+
+export function isDirectoryHandlesPreloaded(): boolean {
+  return handlesPreloaded;
+}
+
+export async function preloadDirectoryHandles(): Promise<void> {
+  try {
+    await Promise.all([loadDirectoryHandle("lte"), loadDirectoryHandle("wifi")]);
+  } finally {
+    handlesPreloaded = true;
+  }
+}
+
 export async function saveDirectoryHandle(
   modeKey: "lte" | "wifi",
   handle: DirectoryHandleLike
 ): Promise<void> {
+  inMemoryHandles.set(modeKey, handle);
   try {
     const db = await openHandlesDb();
     await new Promise<void>((resolve, reject) => {
@@ -87,6 +110,8 @@ export async function saveDirectoryHandle(
 export async function loadDirectoryHandle(
   modeKey: "lte" | "wifi"
 ): Promise<DirectoryHandleLike | null> {
+  const mem = inMemoryHandles.get(modeKey);
+  if (mem) return mem;
   try {
     const db = await openHandlesDb();
     const res = await new Promise<DirectoryHandleLike | null>((resolve, reject) => {
@@ -96,6 +121,9 @@ export async function loadDirectoryHandle(
       req.onerror = () => reject(req.error);
     });
     db.close();
+    if (res) {
+      inMemoryHandles.set(modeKey, res);
+    }
     return res;
   } catch {
     return null;
@@ -103,6 +131,7 @@ export async function loadDirectoryHandle(
 }
 
 export async function clearDirectoryHandle(modeKey: "lte" | "wifi"): Promise<void> {
+  inMemoryHandles.delete(modeKey);
   try {
     const db = await openHandlesDb();
     await new Promise<void>((resolve, reject) => {
@@ -183,17 +212,37 @@ export async function verifyDirectoryReadPermission(
 
 export async function readExcelFilesFromDirectoryHandle(
   handle: DirectoryHandleLike,
-  includeSubfolders = false
+  includeSubfolders = true,
+  onProgress?: (scannedDirs: number, foundFiles: number) => void
 ): Promise<File[]> {
   const collected: File[] = [];
+  let scannedDirs = 0;
 
   async function walk(dir: DirectoryHandleLike, prefix: string) {
+    scannedDirs += 1;
+    const fileEntries: FileHandleLike[] = [];
+    const subDirs: DirectoryHandleLike[] = [];
+
     for await (const entry of dir.values()) {
       if (entry.kind === "file") {
         if (isExcelOrCsvFilename(entry.name)) {
+          fileEntries.push(entry);
+        }
+      } else if (entry.kind === "directory" && includeSubfolders) {
+        if (!entry.name.startsWith(".")) {
+          subDirs.push(entry);
+        }
+      }
+    }
+
+    // Read file handles in parallel batches of 12 for fast scanning on local & network folders
+    const BATCH_SIZE = 12;
+    for (let i = 0; i < fileEntries.length; i += BATCH_SIZE) {
+      const batch = fileEntries.slice(i, i + BATCH_SIZE);
+      const files = await Promise.all(
+        batch.map(async (entry) => {
           try {
             const file = await entry.getFile();
-            // Attach relative path metadata for duplicate tracking without mutating read-only props
             if (prefix && !(file as any)._folderRelativePath) {
               try {
                 Object.defineProperty(file, "_folderRelativePath", {
@@ -204,13 +253,26 @@ export async function readExcelFilesFromDirectoryHandle(
                 // ignore
               }
             }
-            collected.push(file);
+            return file;
           } catch (e) {
             console.warn(`Failed reading file ${entry.name} from folder:`, e);
+            return null;
           }
-        }
-      } else if (entry.kind === "directory" && includeSubfolders) {
-        await walk(entry, prefix ? `${prefix}/${entry.name}` : entry.name);
+        })
+      );
+      for (const f of files) {
+        if (f) collected.push(f);
+      }
+      onProgress?.(scannedDirs, collected.length);
+    }
+
+    onProgress?.(scannedDirs, collected.length);
+
+    for (const sub of subDirs) {
+      try {
+        await walk(sub, prefix ? `${prefix}/${sub.name}` : sub.name);
+      } catch (e) {
+        console.warn(`Failed reading subfolder ${sub.name}:`, e);
       }
     }
   }

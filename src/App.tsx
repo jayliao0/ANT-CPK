@@ -61,6 +61,9 @@ import { XlsxWorkerPool } from "./workers/xlsxPool";
 import {
   defaultAutoFolderConfig,
   loadDirectoryHandle,
+  getCachedDirectoryHandleSync,
+  isDirectoryHandlesPreloaded,
+  preloadDirectoryHandles,
   verifyDirectoryReadPermission,
   readExcelFilesFromDirectoryHandle,
   tryPickDirectoryHandle,
@@ -232,6 +235,8 @@ export default function App() {
 
   // 匯入加速與狀態指示
   const [isImporting, setIsImporting] = useState<boolean>(false);
+  const [isScanningFolder, setIsScanningFolder] = useState<boolean>(false);
+  const [scanStatusText, setScanStatusText] = useState<string>("");
   const [importNotice, setImportNotice] = useState<string>("");
   const [importNoticeActionSetting, setImportNoticeActionSetting] = useState<boolean>(false);
   const [importProgress, setImportProgress] = useState<{ current: number; total: number; fileName: string }>({
@@ -240,11 +245,17 @@ export default function App() {
     fileName: "",
   });
   const isImportingRef = useRef<boolean>(false);
+  const isScanningFolderRef = useRef<boolean>(false);
   const folderFallbackInputRef = useRef<HTMLInputElement>(null);
   const importedFileFingerprintsRef = useRef<{ lte: Set<string>; wifi: Set<string> }>({
     lte: new Set<string>(),
     wifi: new Set<string>(),
   });
+
+  // 頁面載入時預先從 IndexedDB 載入已授權的資料夾 Handle 到記憶體，避免點擊「自動讀取」時因非同步讀取遺失瀏覽器權限手勢
+  useEffect(() => {
+    preloadDirectoryHandles();
+  }, []);
   const [selectedExportType, setSelectedExportType] = useState<"standard" | "fa">("standard");
   const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
   const exportMenuRef = useRef<HTMLDivElement>(null);
@@ -2679,17 +2690,16 @@ export default function App() {
         });
       }
 
-      // 記錄成功處理的檔案指紋，供下次自動讀取略過重複檔案使用
-      files.forEach((f) => {
-        importedFileFingerprintsRef.current[modeKey].add(getFileFingerprint(f));
-      });
-
-      // 提供明確的篩選匯入回饋訊息
+      // 提供明確的篩選匯入回饋訊息（僅在成功匯入數據時記錄檔案指紋，避免規則未設定前誤鎖檔案）
       const importedCount = targetWifi ? incomingWifiRows.length : incomingLteRows.length;
       const sourcePrefix = options?.sourceLabel
         ? `${options.sourceLabel}${options.folderName ? `「${options.folderName}」` : ""}完成`
         : "匯入成功";
       if (importedCount > 0) {
+        files.forEach((f) => {
+          importedFileFingerprintsRef.current[modeKey].add(getFileFingerprint(f));
+        });
+        setImportNoticeActionSetting(false);
         setImportNotice(
           `${sourcePrefix}：已依據規則篩選，共匯入 ${importedCount} 筆符合條件之機台數據${
             skippedFilesCount > 0 ? `（已略過 ${skippedFilesCount} 個未符合規則之檔案）` : ""
@@ -2697,10 +2707,10 @@ export default function App() {
         );
         setTimeout(() => setImportNotice(""), 6000);
       } else if (files.length > 0) {
+        setImportNoticeActionSetting(true);
         setImportNotice(
-          `${options?.sourceLabel ? `${options.sourceLabel}：` : ""}所選 ${files.length} 個檔案皆未包含符合設定規則的測項，未匯入任何數據。請確認設定中的測項規則。`
+          `${options?.sourceLabel ? `${options.sourceLabel}：` : ""}所選 ${files.length} 個檔案皆未包含符合設定規則的測項，未匯入任何數據。請確認 Setting 中的測項規則或標題範圍。`
         );
-        setTimeout(() => setImportNotice(""), 7000);
       }
     } finally {
       workerPool.terminate();
@@ -2854,13 +2864,14 @@ export default function App() {
       saveLteFullConfig(updatedLte);
     }
 
-    const filteredBySub = autoCfg.includeSubfolders
-      ? allExcel
-      : allExcel.filter((f) => {
-          const rel = (f as any).webkitRelativePath as string | undefined;
-          if (!rel) return true;
-          return rel.split("/").filter(Boolean).length <= 2;
-        });
+    const filteredBySub =
+      autoCfg.includeSubfolders !== false
+        ? allExcel
+        : allExcel.filter((f) => {
+            const rel = (f as any).webkitRelativePath as string | undefined;
+            if (!rel) return true;
+            return rel.split("/").filter(Boolean).length <= 2;
+          });
 
     const skipDup = autoCfg.skipDuplicates !== false;
     const known = importedFileFingerprintsRef.current[modeKey];
@@ -2871,9 +2882,11 @@ export default function App() {
     if (filesToImport.length === 0) {
       setImportNoticeActionSetting(false);
       setImportNotice(
-        `資料夾「${folderName}」內共 ${filteredBySub.length} 個 Excel/CSV 檔案，已全數匯入過（無新檔案）。`
+        filteredBySub.length === 0
+          ? `資料夾「${folderName}」內找不到 Excel / CSV 檔案。`
+          : `資料夾「${folderName}」內共 ${filteredBySub.length} 個 Excel/CSV 檔案，已全數匯入過（無新檔案）。如需重新匯入，請點擊「清空數據」或於 Setting 取消勾選「自動略過已匯入過的相同檔案」。`
       );
-      setTimeout(() => setImportNotice(""), 5000);
+      setTimeout(() => setImportNotice(""), 6000);
       return;
     }
 
@@ -2886,7 +2899,7 @@ export default function App() {
 
   const handleAutoReadFolder = useCallback(
     async (silent = false) => {
-      if (isImportingRef.current) return;
+      if (isImportingRef.current || isScanningFolderRef.current) return;
 
       const modeKey: "lte" | "wifi" = isWifiTab ? "wifi" : "lte";
       const autoCfg = activeConfig.autoFolder || defaultAutoFolderConfig;
@@ -2902,110 +2915,201 @@ export default function App() {
       }
 
       const skipDup = autoCfg.skipDuplicates !== false;
-      const includeSubs = Boolean(autoCfg.includeSubfolders);
+      const includeSubs = autoCfg.includeSubfolders !== false;
       const known = importedFileFingerprintsRef.current[modeKey];
 
-      // 1. 優先使用已持久化授權的 FileSystemDirectoryHandle
-      const handle = await loadDirectoryHandle(modeKey);
-      if (handle) {
-        const granted = await verifyDirectoryReadPermission(handle, !silent);
-        if (granted) {
-          const folderFiles = await readExcelFilesFromDirectoryHandle(handle, includeSubs);
+      const stopScanning = () => {
+        isScanningFolderRef.current = false;
+        setIsScanningFolder(false);
+        setScanStatusText("");
+      };
+
+      try {
+        // 1. 優先同步取得已預載的 FileSystemDirectoryHandle（保留瀏覽器點擊手勢以觸發授權視窗）
+        let handle = getCachedDirectoryHandleSync(modeKey);
+        if (!handle && !isDirectoryHandlesPreloaded()) {
+          handle = await loadDirectoryHandle(modeKey);
+        }
+
+        if (handle) {
+          const granted = await verifyDirectoryReadPermission(handle, !silent);
+          if (granted) {
+            if (!silent) {
+              isScanningFolderRef.current = true;
+              setIsScanningFolder(true);
+              setScanStatusText("掃描中...");
+              setImportNoticeActionSetting(false);
+              setImportNotice(
+                `正在掃描資料夾「${autoCfg.folderPath || handle.name}」${includeSubs ? "（含子資料夾）" : ""}...`
+              );
+            }
+
+            const folderFiles = await readExcelFilesFromDirectoryHandle(
+              handle,
+              includeSubs,
+              (_dirs, found) => {
+                if (!silent) {
+                  setScanStatusText(`掃描中 (${found})`);
+                }
+              }
+            );
+            stopScanning();
+
+            const filesToImport = skipDup
+              ? folderFiles.filter((f) => !known.has(getFileFingerprint(f)))
+              : folderFiles;
+
+            if (filesToImport.length === 0) {
+              if (!silent) {
+                if (folderFiles.length === 0) {
+                  setImportNoticeActionSetting(!includeSubs);
+                  setImportNotice(
+                    includeSubs
+                      ? `資料夾「${autoCfg.folderPath || handle.name}」（含子資料夾）內找不到任何 Excel / CSV 檔案。`
+                      : `資料夾「${autoCfg.folderPath || handle.name}」最上層找不到 Excel / CSV 檔案。若檔案位於子資料夾內，請至 Setting 勾選「包含子資料夾」。`
+                  );
+                } else {
+                  setImportNoticeActionSetting(false);
+                  setImportNotice(
+                    `資料夾「${autoCfg.folderPath || handle.name}」目前沒有新的檔案（共 ${folderFiles.length} 個皆已匯入過）。如需重新匯入，請點擊「清空數據」或於 Setting 取消勾選「自動略過已匯入過的相同檔案」。`
+                  );
+                  setTimeout(() => setImportNotice(""), 6500);
+                }
+              }
+              return;
+            }
+
+            await importExcelFiles(filesToImport, {
+              sourceLabel: "自動讀取資料夾",
+              folderName: autoCfg.folderPath || handle.name,
+              targetMode: modeKey,
+            });
+            return;
+          }
+
+          if (silent) return;
+
+          setImportNoticeActionSetting(true);
+          setImportNotice(
+            `瀏覽器尚未取得資料夾「${autoCfg.folderPath || handle.name}」的讀取權限（重新整理頁面後需重新確認授權）。請再點一次「自動讀取」並點擊「檢視檔案」，或至 Setting 重新點選「選擇資料夾」。`
+          );
+          return;
+        }
+
+        // 2. 嘗試讀取備援快取的資料夾檔案 (iframe 或不支援 showDirectoryPicker 環境)
+        const cached = getCachedFolderFiles(modeKey, includeSubs);
+        if (cached && cached.files.length > 0) {
+          const filesToImport = skipDup
+            ? cached.files.filter((f) => !known.has(getFileFingerprint(f)))
+            : cached.files;
+
+          if (filesToImport.length > 0) {
+            await importExcelFiles(filesToImport, {
+              sourceLabel: "自動讀取資料夾",
+              folderName: autoCfg.folderPath || cached.folderName,
+              targetMode: modeKey,
+            });
+            return;
+          }
+          if (silent) return;
+          setImportNoticeActionSetting(false);
+          setImportNotice(
+            `資料夾「${autoCfg.folderPath || cached.folderName}」目前沒有新的檔案（共 ${cached.files.length} 個皆已匯入過）。如需重新匯入，請點擊「清空數據」或於 Setting 取消勾選「自動略過已匯入過的相同檔案」。`
+          );
+          setTimeout(() => setImportNotice(""), 6500);
+          return;
+        }
+
+        if (silent) return;
+
+        // 3. 尚未綁定瀏覽器資料夾（例如僅手動輸入路徑文字、或剛匯入 Setting JSON）：立即開啟資料夾選擇視窗完成授權與匯入
+        const pickRes = await tryPickDirectoryHandle(modeKey);
+        if (pickRes.status === "handle") {
+          if (isWifiTab) {
+            const updatedWifi = {
+              ...wifiConfig,
+              autoFolder: {
+                ...autoCfg,
+                enabled: true,
+                folderPath: pickRes.folderName,
+              },
+            };
+            setWifiConfig(updatedWifi);
+            saveWifiFullConfig(updatedWifi);
+          } else {
+            const updatedLte = {
+              ...lteConfig,
+              autoFolder: {
+                ...autoCfg,
+                enabled: true,
+                folderPath: pickRes.folderName,
+              },
+            };
+            setLteConfig(updatedLte);
+            saveLteFullConfig(updatedLte);
+          }
+
+          isScanningFolderRef.current = true;
+          setIsScanningFolder(true);
+          setScanStatusText("掃描中...");
+          setImportNoticeActionSetting(false);
+          setImportNotice(
+            `已綁定資料夾「${pickRes.folderName}」，正在掃描檔案${includeSubs ? "（含子資料夾）" : ""}...`
+          );
+
+          const folderFiles = await readExcelFilesFromDirectoryHandle(
+            pickRes.handle,
+            includeSubs,
+            (_dirs, found) => {
+              setScanStatusText(`掃描中 (${found})`);
+            }
+          );
+          stopScanning();
+
           const filesToImport = skipDup
             ? folderFiles.filter((f) => !known.has(getFileFingerprint(f)))
             : folderFiles;
 
           if (filesToImport.length === 0) {
-            if (!silent) {
-              setImportNoticeActionSetting(false);
-              setImportNotice(
-                folderFiles.length === 0
-                  ? `資料夾「${autoCfg.folderPath || handle.name}」內找不到 Excel / CSV 檔案。`
-                  : `資料夾「${autoCfg.folderPath || handle.name}」目前沒有新的檔案（共 ${folderFiles.length} 個皆已匯入過）。`
-              );
-              setTimeout(() => setImportNotice(""), 5000);
-            }
+            setImportNoticeActionSetting(!includeSubs && folderFiles.length === 0);
+            setImportNotice(
+              folderFiles.length === 0
+                ? `已綁定資料夾「${pickRes.folderName}」，但資料夾內找不到 Excel / CSV 檔案${!includeSubs ? "（若檔案在子資料夾中，請至 Setting 勾選「包含子資料夾」）" : ""}。`
+                : `已綁定資料夾「${pickRes.folderName}」，共 ${folderFiles.length} 個檔案皆已匯入過（無新檔案）。`
+            );
             return;
           }
 
           await importExcelFiles(filesToImport, {
             sourceLabel: "自動讀取資料夾",
-            folderName: autoCfg.folderPath || handle.name,
+            folderName: pickRes.folderName,
             targetMode: modeKey,
           });
-          return;
-        }
-        if (silent) return;
-      }
-
-      // 2. 嘗試讀取備援快取的資料夾檔案 (iframe 或不支援 showDirectoryPicker 環境)
-      const cached = getCachedFolderFiles(modeKey, includeSubs);
-      if (cached && cached.files.length > 0) {
-        const filesToImport = skipDup
-          ? cached.files.filter((f) => !known.has(getFileFingerprint(f)))
-          : cached.files;
-
-        if (filesToImport.length > 0) {
-          await importExcelFiles(filesToImport, {
-            sourceLabel: "自動讀取資料夾",
-            folderName: autoCfg.folderPath || cached.folderName,
-            targetMode: modeKey,
-          });
-          return;
-        }
-        if (silent) return;
-      }
-
-      if (silent) return;
-
-      // 3. 尚未授權資料夾或需重新選取資料夾：引導選擇資料夾後立即自動匯入
-      const pickRes = await tryPickDirectoryHandle(modeKey);
-      if (pickRes.status === "handle") {
-        if (isWifiTab) {
-          const updatedWifi = {
-            ...wifiConfig,
-            autoFolder: {
-              ...autoCfg,
-              enabled: true,
-              folderPath: pickRes.folderName,
-            },
-          };
-          setWifiConfig(updatedWifi);
-          saveWifiFullConfig(updatedWifi);
-        } else {
-          const updatedLte = {
-            ...lteConfig,
-            autoFolder: {
-              ...autoCfg,
-              enabled: true,
-              folderPath: pickRes.folderName,
-            },
-          };
-          setLteConfig(updatedLte);
-          saveLteFullConfig(updatedLte);
-        }
-
-        const folderFiles = await readExcelFilesFromDirectoryHandle(pickRes.handle, includeSubs);
-        const filesToImport = skipDup
-          ? folderFiles.filter((f) => !known.has(getFileFingerprint(f)))
-          : folderFiles;
-
-        if (filesToImport.length === 0) {
-          setImportNoticeActionSetting(false);
+        } else if (pickRes.status === "use_fallback") {
+          setImportNoticeActionSetting(true);
           setImportNotice(
-            `已綁定資料夾「${pickRes.folderName}」，目前資料夾內沒有新的 Excel / CSV 檔案可匯入。`
+            "瀏覽器尚未綁定此資料夾的存取授權，請於彈出視窗選取資料夾，或使用「匯入資料夾」按鈕 / 前往 Setting 點擊「選擇資料夾」。"
           );
-          setTimeout(() => setImportNotice(""), 5000);
-          return;
+          folderFallbackInputRef.current?.click();
         }
-
-        await importExcelFiles(filesToImport, {
-          sourceLabel: "自動讀取資料夾",
-          folderName: pickRes.folderName,
-          targetMode: modeKey,
-        });
-      } else if (pickRes.status === "use_fallback") {
-        folderFallbackInputRef.current?.click();
+      } catch (err: any) {
+        stopScanning();
+        console.error("Auto read folder failed:", err);
+        if (!silent) {
+          const errName = err?.name || "";
+          const reason =
+            errName === "NotFoundError"
+              ? "原綁定的資料夾已移動、重新命名或網路磁碟已斷線"
+              : errName === "NotAllowedError" || errName === "SecurityError"
+              ? "瀏覽器拒絕資料夾存取權限"
+              : err?.message || "讀取資料夾時發生錯誤";
+          setImportNoticeActionSetting(true);
+          setImportNotice(
+            `自動讀取資料夾失敗：${reason}。請前往 Setting 重新點擊「選擇資料夾」綁定路徑。`
+          );
+        }
+      } finally {
+        stopScanning();
       }
     },
     [isWifiTab, activeConfig, wifiConfig, lteConfig, importExcelFiles]
@@ -3418,10 +3522,10 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => handleAutoReadFolder(false)}
-                  disabled={isImporting}
+                  disabled={isImporting || isScanningFolder}
                   className={`flex items-center gap-1.5 px-3 py-1.5 text-sm font-semibold border-l border-gray-300 transition-all ${
-                    isImporting
-                      ? "bg-gray-100 text-gray-400 cursor-wait"
+                    isImporting || isScanningFolder
+                      ? "bg-gray-100 text-gray-500 cursor-wait"
                       : activeConfig.autoFolder?.enabled
                       ? "bg-teal-50 text-teal-800 hover:bg-teal-100 cursor-pointer"
                       : "bg-gray-50 text-gray-600 hover:bg-gray-100 cursor-pointer"
@@ -3432,18 +3536,27 @@ export default function App() {
                       : "自動讀取資料夾（請先於 Setting 勾選啟用並選擇資料夾路徑）"
                   }
                 >
-                  <FolderSync
-                    size={15}
-                    className={
-                      activeConfig.autoFolder?.enabled ? "text-teal-600" : "text-gray-400"
-                    }
-                  />
-                  <span>自動讀取</span>
-                  {activeConfig.autoFolder?.enabled && (
-                    <span
-                      className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
-                      title="已於 Setting 啟用自動讀取資料夾"
-                    />
+                  {isScanningFolder ? (
+                    <>
+                      <Loader2 size={15} className="animate-spin text-teal-600" />
+                      <span>{scanStatusText || "掃描中..."}</span>
+                    </>
+                  ) : (
+                    <>
+                      <FolderSync
+                        size={15}
+                        className={
+                          activeConfig.autoFolder?.enabled ? "text-teal-600" : "text-gray-400"
+                        }
+                      />
+                      <span>自動讀取</span>
+                      {activeConfig.autoFolder?.enabled && (
+                        <span
+                          className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
+                          title="已於 Setting 啟用自動讀取資料夾"
+                        />
+                      )}
+                    </>
                   )}
                 </button>
               </div>
