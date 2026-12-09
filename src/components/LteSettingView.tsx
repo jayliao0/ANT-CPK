@@ -282,7 +282,7 @@ export function loadLteFullConfig(): LteFullConfig {
       });
 
       const enabledTabs: EnabledTabsConfig = {
-        chart: parsed.enabledTabs?.chart === true,
+        chart: false,
         cpk: parsed.enabledTabs?.cpk === true,
         compare: parsed.enabledTabs?.compare === true,
         grr: parsed.enabledTabs?.grr === true,
@@ -1768,34 +1768,13 @@ export default function LteSettingView({
                 頂端功能分頁顯示設定 (Tab Visibility)
               </span>
               <p className="text-[11px] text-gray-500 mt-0.5">
-                可勾選控制是否要在頂端導覽列開啟 CHART、CPK、Compare、Plot 等分析分頁。
+                可勾選控制是否要在頂端導覽列開啟 CPK、Compare、Plot、Golden 等分析分頁。
               </p>
             </div>
           </div>
 
           <div className="p-4 bg-white">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              {/* CHART Tab */}
-              <label className={`flex items-center gap-2.5 p-3 rounded-lg border transition-all cursor-pointer select-none ${
-                localConfig.enabledTabs?.chart === true
-                  ? "bg-blue-50/60 border-blue-300 text-blue-950 font-semibold shadow-2xs"
-                  : "bg-gray-50 border-gray-200 text-gray-500 opacity-70 hover:bg-gray-100"
-              }`}>
-                <input
-                  type="checkbox"
-                  checked={localConfig.enabledTabs?.chart === true}
-                  onChange={(e) => handleToggleTab("chart", e.target.checked)}
-                  className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500 cursor-pointer accent-blue-600"
-                />
-                <div className="flex flex-col">
-                  <span className="text-xs sm:text-sm font-bold flex items-center gap-1.5">
-                    <BarChart3 size={15} className={localConfig.enabledTabs?.chart === true ? "text-blue-600" : "text-gray-400"} />
-                    CHART 分頁
-                  </span>
-                  <span className="text-[11px] text-gray-500 font-normal">圖表折線分析</span>
-                </div>
-              </label>
-
               {/* CPK Tab */}
               <label className={`flex items-center gap-2.5 p-3 rounded-lg border transition-all cursor-pointer select-none ${
                 localConfig.enabledTabs?.cpk === true

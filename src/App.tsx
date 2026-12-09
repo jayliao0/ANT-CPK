@@ -11,7 +11,6 @@ import { Download, Upload, FolderUp, FileSpreadsheet, Settings, Trash2, Loader2,
 import DateRangeFilter from "./components/DateRangeFilter";
 import MultiSelectFilter from "./components/MultiSelectFilter";
 import CpkView, { CpkCategoryConfig } from "./components/CpkView";
-import ChartView from "./components/ChartView";
 import CompareView from "./components/CompareView";
 import GrrView from "./components/GrrView";
 import GoldenView from "./components/GoldenView";
@@ -77,13 +76,12 @@ import {
   extractExcelFilesFromDataTransfer,
 } from "./utils/folderSync";
 
-const MemoChartView = memo(ChartView);
 const MemoCpkView = memo(CpkView);
 const MemoCompareView = memo(CompareView);
 const MemoGrrView = memo(GrrView);
 const MemoGoldenView = memo(GoldenView);
 
-type TabType = "LTE DATA" | "LTE CHART" | "LTE CPK" | "LTE Setting";
+type TabType = "LTE DATA" | "LTE CPK" | "LTE Setting";
 type LteSubView = "LTE RAW DATA" | "LTE ANT0 TX" | "LTE ANT0 RX" | "LTE ANT1 TX";
 type WifiSubView = "WIFI RAW DATA" | "WIFI TX" | "WIFI RX";
 export type ThresholdOp = ">=" | ">" | "<=" | "<" | "=" | "between" | "not_between";
@@ -142,9 +140,6 @@ export default function App() {
     const tabs: string[] = [];
     tabs.push(showPrefix ? `${p} DATA` : "DATA");
 
-    if (enabled.chart === true) {
-      tabs.push(showPrefix ? `${p} CHART` : "CHART");
-    }
     if (enabled.cpk === true) {
       tabs.push(showPrefix ? `${p} CPK` : "CPK");
     }
@@ -1669,94 +1664,6 @@ export default function App() {
     );
   };
 
-  const {
-    avgRow,
-    measureMinRow,
-    measureMaxRow,
-    gapRow,
-    gapSpecRow,
-    stdevRow,
-  } = useMemo(() => {
-    const avgR: TableRow = { SN: "Average" };
-    const minR: TableRow = { SN: "Measure_MIN" };
-    const maxR: TableRow = { SN: "Measure_MAX" };
-    const gapR: TableRow = { SN: "GAP (abs(Max-Min))" };
-    const gapSpecR: TableRow = { SN: "GAP_SPEC(+/-)" };
-    const stdevR: TableRow = { SN: "STDEV" };
-
-    const currentRules = isWifiTab ? wifiConfig.itemRules : lteConfig.itemRules;
-
-    const colNums: Record<string, number[]> = {};
-    visibleHeaders.forEach((h) => {
-      if (!isMetaHeader(h)) {
-        colNums[h] = [];
-      }
-    });
-
-    for (let i = 0; i < dataOnly.length; i++) {
-      const row = dataOnly[i];
-      for (let j = 0; j < visibleHeaders.length; j++) {
-        const header = visibleHeaders[j];
-        if (isMetaHeader(header)) continue;
-        const val = getRowValue(row, header, currentRules);
-        if (val !== undefined && val !== "") {
-          const strVal = String(val).trim().toUpperCase();
-          if (strVal !== "PASS" && strVal !== "FAIL" && strVal !== "RE" && strVal !== "NA" && strVal !== "N/A") {
-            const num = parseFloat(strVal);
-            if (!isNaN(num)) {
-              colNums[header].push(num);
-            }
-          }
-        }
-      }
-    }
-
-    visibleHeaders.forEach((header) => {
-      if (isMetaHeader(header)) return;
-
-      let maxSpec = parseFloat(getRowValue(maxRow, header, currentRules));
-      let minSpec = parseFloat(getRowValue(minRow, header, currentRules));
-      if (!isNaN(maxSpec) && !isNaN(minSpec)) {
-        const gapSpecVal = Math.abs(maxSpec - minSpec) / 2;
-        gapSpecR[header] = Number.isInteger(gapSpecVal)
-          ? gapSpecVal.toString()
-          : Number(gapSpecVal.toFixed(2)).toString();
-      } else {
-        gapSpecR[header] = "";
-      }
-
-      const nums = colNums[header];
-      if (!nums || nums.length === 0) return;
-
-      const sum = nums.reduce((a, b) => a + b, 0);
-      const avg = sum / nums.length;
-      const min = Math.min(...nums);
-      const max = Math.max(...nums);
-      const gap = Math.abs(max - min);
-
-      let stdev = 0;
-      if (nums.length > 1) {
-        const variance = nums.reduce((a, b) => a + Math.pow(b - avg, 2), 0) / (nums.length - 1);
-        stdev = Math.sqrt(variance);
-      }
-
-      avgR[header] = Number.isInteger(avg) ? avg.toString() : avg.toFixed(2);
-      minR[header] = Number.isInteger(min) ? min.toString() : min.toFixed(2);
-      maxR[header] = Number.isInteger(max) ? max.toString() : max.toFixed(2);
-      gapR[header] = Number.isInteger(gap) ? gap.toString() : gap.toFixed(2);
-      stdevR[header] = Number.isInteger(stdev) ? stdev.toString() : stdev.toFixed(2);
-    });
-
-    return {
-      avgRow: avgR,
-      measureMinRow: minR,
-      measureMaxRow: maxR,
-      gapRow: gapR,
-      gapSpecRow: gapSpecR,
-      stdevRow: stdevR,
-    };
-  }, [dataOnly, visibleHeaders, maxRow, minRow, isWifiTab, lteConfig.itemRules, wifiConfig.itemRules]);
-
   const separatorRow: TableRow = useMemo(() => ({ SN: "SPEC & ROWDATA" }), []);
   const emptyRowsList: TableRow[] = useMemo(
     () =>
@@ -1783,18 +1690,8 @@ export default function App() {
   }, [tablePage, totalTablePages]);
 
   const summaryRows = useMemo(
-    () => [
-      avgRow,
-      measureMinRow,
-      measureMaxRow,
-      gapRow,
-      gapSpecRow,
-      stdevRow,
-      separatorRow,
-      maxRow,
-      minRow,
-    ],
-    [avgRow, measureMinRow, measureMaxRow, gapRow, gapSpecRow, stdevRow, separatorRow, maxRow, minRow]
+    () => [separatorRow, maxRow, minRow],
+    [separatorRow, maxRow, minRow]
   );
 
   // Full rows (used for Excel export so all filtered rows are exported)
@@ -3594,11 +3491,11 @@ export default function App() {
           </div>
         </div>
 
-        {/* Tabs: <PREFIX> DATA, <PREFIX> CHART, <PREFIX> CPK, <PREFIX> Compare, <PREFIX> Plot, <PREFIX> Golden, Setting */}
+        {/* Tabs: <PREFIX> DATA, <PREFIX> CPK, <PREFIX> Compare, <PREFIX> Plot, <PREFIX> Golden, Setting */}
         <div className="flex bg-gray-100 p-1 rounded-md border border-gray-200 overflow-x-auto min-w-0">
           {mainTabs.map((tab) => {
             const isSetting = tab === "Setting" || tab.endsWith("Setting");
-            const isChartOrCpk = tab.endsWith("CHART") || tab.endsWith("CPK");
+            const isCpk = tab.endsWith("CPK");
             const isCompare = tab.endsWith("Compare") || tab === "Compare";
             const isGrr = tab.endsWith("Plot") || tab === "Plot" || tab.endsWith("GRR") || tab === "GRR";
             const isGolden = tab.endsWith("Golden") || tab === "Golden";
@@ -3620,7 +3517,7 @@ export default function App() {
                 }`}
               >
                 {isSetting && <Settings size={15} />}
-                {isChartOrCpk && <BarChart3 size={15} />}
+                {isCpk && <BarChart3 size={15} />}
                 {isCompare && <GitCompare size={15} />}
                 {isGrr && <TrendingUp size={15} />}
                 {isGolden && <Crown size={15} className="text-amber-500" />}
@@ -3915,8 +3812,6 @@ export default function App() {
           {(() => {
             const isSettingTab =
               activeTab === "Setting" || activeTab === "LTE Setting" || activeTab.endsWith("Setting");
-            const isChartTab =
-              !isSettingTab && activeTab.endsWith("CHART") && activeConfig.enabledTabs?.chart === true;
             const isCpkTab =
               !isSettingTab && activeTab.endsWith("CPK") && activeConfig.enabledTabs?.cpk === true;
             const isCompareTab =
@@ -3932,7 +3827,7 @@ export default function App() {
               (activeTab.endsWith("Golden") || activeTab === "Golden") &&
               activeConfig.enabledTabs?.golden === true;
             const isDataTab =
-              !isSettingTab && !isChartTab && !isCpkTab && !isCompareTab && !isGrrTab && !isGoldenTab;
+              !isSettingTab && !isCpkTab && !isCompareTab && !isGrrTab && !isGoldenTab;
 
             return (
               <>
@@ -3964,23 +3859,6 @@ export default function App() {
                     )}
                   </div>
                 )}
-
-                {/* CHART View (lazily mounted, kept alive when hidden, auto-refreshes if DATA changes) */}
-                <KeepAliveTab active={isChartTab} enabled={activeConfig.enabledTabs?.chart === true}>
-                  <MemoChartView
-                    title={`${modePrefix || "LTE"} CHART`}
-                    categories={isWifiTab ? wifiCpkCategories : lteCpkCategories}
-                    rows={dataOnly}
-                    minRow={minRow}
-                    maxRow={maxRow}
-                    getHeadersForTab={getHeadersForTab}
-                    isMetaHeader={isMetaHeader}
-                    onImportClick={handleOpenImportFile}
-                    onImportFolderClick={handleOpenImportFolder}
-                    itemRules={activeItemRules}
-                    dateRangeFilterNode={sharedDateRangeFilter}
-                  />
-                </KeepAliveTab>
 
                 {/* CPK View (lazily mounted, kept alive when hidden, auto-refreshes if DATA changes) */}
                 <KeepAliveTab active={isCpkTab} enabled={activeConfig.enabledTabs?.cpk === true}>
