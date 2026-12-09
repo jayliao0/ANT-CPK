@@ -58,6 +58,47 @@ const IGNORED_KEYS = [
   "Except",
 ];
 
+interface StaticRawLineItem {
+  id: string;
+  dateKey: string;
+  configKey: string;
+  color: string;
+  points: string;
+}
+
+const StaticRawLinesLayer = React.memo(function StaticRawLinesLayer({
+  lines,
+  baseOpacity,
+  baseStrokeWidth,
+  dimmed,
+}: {
+  lines: StaticRawLineItem[];
+  baseOpacity: number;
+  baseStrokeWidth: number;
+  dimmed: boolean;
+}) {
+  return (
+    <g
+      opacity={dimmed ? 0.22 : 1}
+      pointerEvents="none"
+      className="transition-opacity duration-150"
+    >
+      {lines.map((line) => (
+        <polyline
+          key={line.id}
+          points={line.points}
+          fill="none"
+          stroke={line.color}
+          strokeWidth={baseStrokeWidth}
+          strokeOpacity={baseOpacity}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      ))}
+    </g>
+  );
+});
+
 // High-contrast color palette for Date groups (same day = same color)
 const PALETTE = [
   "#2563eb", // blue-600
@@ -139,6 +180,44 @@ function getRowConfigKey(row: TableRow): string {
   if (!raw) return UNKNOWN_CONFIG_LABEL;
   const cleaned = raw.replace(/^Config[:\s]*/i, "").trim();
   return cleaned || UNKNOWN_CONFIG_LABEL;
+}
+
+const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function formatShortMonthDay(dateKey: string): string {
+  if (!dateKey || dateKey === UNKNOWN_DATE_LABEL) return dateKey;
+  const ymd = dateKey.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+  if (ymd) {
+    const mIdx = parseInt(ymd[2], 10) - 1;
+    const day = parseInt(ymd[3], 10);
+    if (mIdx >= 0 && mIdx < 12 && !isNaN(day)) {
+      return `${SHORT_MONTHS[mIdx]} ${day}`;
+    }
+  }
+  const md = dateKey.match(/^(\d{1,2})[-/](\d{1,2})$/);
+  if (md) {
+    const mIdx = parseInt(md[1], 10) - 1;
+    const day = parseInt(md[2], 10);
+    if (mIdx >= 0 && mIdx < 12 && !isNaN(day)) {
+      return `${SHORT_MONTHS[mIdx]} ${day}`;
+    }
+  }
+  return dateKey;
+}
+
+function formatShortDateTime(timeRaw: string, dateKey: string): string {
+  const shortDate = formatShortMonthDay(dateKey);
+  if (!timeRaw) return shortDate;
+  const tm = timeRaw.match(/\b(\d{1,2}):(\d{2})(?::\d{2})?\b/);
+  if (tm) {
+    return `${shortDate} ${tm[1].padStart(2, "0")}:${tm[2]}`;
+  }
+  return shortDate;
+}
+
+function formatCompactLimit(val: number): string {
+  if (Number.isInteger(val)) return String(val);
+  return parseFloat(val.toFixed(2)).toString();
 }
 
 export interface PlotRecord {
@@ -297,6 +376,14 @@ export default function GrrView({
     }[];
     recordIds: Set<string>;
     dateKeys: Set<string>;
+    svgX: number;
+    svgY: number;
+    svgWidth: number;
+    svgHeight: number;
+  } | null>(null);
+  const [hoveredRawPoint, setHoveredRawPoint] = useState<{
+    recordId: string;
+    itemIdx: number;
     svgX: number;
     svgY: number;
     svgWidth: number;
@@ -852,6 +939,85 @@ export default function GrrView({
   const plotWidth = 1120;
   const plotHeight = chartHeight - marginTop - marginBottom;
 
+  // Precompute visible raw polyline strings & lookup maps for the active interactive chart
+  const activeRawLineGeometry = useMemo(() => {
+    const empty = {
+      lines: [] as StaticRawLineItem[],
+      byId: new Map<string, StaticRawLineItem>(),
+      byDate: new Map<string, StaticRawLineItem[]>(),
+      byConfig: new Map<string, StaticRawLineItem[]>(),
+    };
+    if (!showRawLines || itemDataList.length === 0 || plotRecords.length === 0) return empty;
+
+    const itemCount = itemDataList.length;
+    const xStep = itemCount > 1 ? plotWidth / (itemCount - 1) : 0;
+    const xCoords = new Array<number>(itemCount);
+    for (let i = 0; i < itemCount; i++) {
+      xCoords[i] = itemCount <= 1 ? marginLeft + plotWidth / 2 : marginLeft + i * xStep;
+    }
+    const ySpan = yMax - yMin;
+    const getY = (val: number) =>
+      ySpan === 0 ? marginTop + plotHeight / 2 : marginTop + plotHeight - ((val - yMin) / ySpan) * plotHeight;
+
+    const lines: StaticRawLineItem[] = [];
+    const byId = new Map<string, StaticRawLineItem>();
+    const byDate = new Map<string, StaticRawLineItem[]>();
+    const byConfig = new Map<string, StaticRawLineItem[]>();
+
+    for (let rIdx = 0; rIdx < plotRecords.length; rIdx++) {
+      const rec = plotRecords[rIdx];
+      if (hiddenDateMap[rec.dateKey] || hiddenConfigMap[rec.configKey]) continue;
+
+      const pts: string[] = [];
+      for (let idx = 0; idx < itemCount; idx++) {
+        const val = itemDataList[idx].recordValues[rec.id];
+        if (val !== undefined && val !== null) {
+          pts.push(`${xCoords[idx].toFixed(1)},${getY(val).toFixed(1)}`);
+        }
+      }
+      if (pts.length === 0) continue;
+
+      const entry: StaticRawLineItem = {
+        id: rec.id,
+        dateKey: rec.dateKey,
+        configKey: rec.configKey,
+        color: dateColorMap[rec.dateKey],
+        points: pts.join(" "),
+      };
+      lines.push(entry);
+      byId.set(rec.id, entry);
+
+      let dateArr = byDate.get(rec.dateKey);
+      if (!dateArr) {
+        dateArr = [];
+        byDate.set(rec.dateKey, dateArr);
+      }
+      dateArr.push(entry);
+
+      let cfgArr = byConfig.get(rec.configKey);
+      if (!cfgArr) {
+        cfgArr = [];
+        byConfig.set(rec.configKey, cfgArr);
+      }
+      cfgArr.push(entry);
+    }
+
+    return { lines, byId, byDate, byConfig };
+  }, [
+    showRawLines,
+    itemDataList,
+    plotRecords,
+    hiddenDateMap,
+    hiddenConfigMap,
+    dateColorMap,
+    yMin,
+    yMax,
+    marginLeft,
+    marginTop,
+    plotWidth,
+    plotHeight,
+  ]);
+
   const handleCancelExport = () => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -974,6 +1140,15 @@ export default function GrrView({
           width="100%"
           viewBox={`0 0 ${svgWidth} ${chartHeight}`}
           className="overflow-visible font-sans"
+          onMouseLeave={
+            !isExport
+              ? () => {
+                  setHoveredRawPoint(null);
+                  setHoveredAvgPoint(null);
+                  setHoveredFailPoint(null);
+                }
+              : undefined
+          }
         >
           {/* Background Grid Lines */}
           {ticks.map((tick, idx) => {
@@ -1113,69 +1288,228 @@ export default function GrrView({
             );
           })()}
 
-          {/* Layer 1: Individual Test Data Lines (Colored by Date, thin translucent lines) */}
-          {showRawLines &&
-            plotRecords.map((rec) => {
-              if (hiddenDateMap[rec.dateKey] || hiddenConfigMap[rec.configKey]) return null;
-              const color = dateColorMap[rec.dateKey];
-              const isFailRecordHovered = !isExport && Boolean(hoveredFailPoint?.recordIds.has(rec.id));
-              const isAnyFailHovered = !isExport && hoveredFailPoint !== null;
-              const isDateHovered = !isExport && hoveredDate === rec.dateKey;
-              const isOtherDateHovered = !isExport && hoveredDate !== null && hoveredDate !== rec.dateKey;
-              const isConfigHovered = !isExport && hoveredConfig === rec.configKey;
-              const isOtherConfigHovered =
-                !isExport && hoveredConfig !== null && hoveredConfig !== rec.configKey;
-              const points: { x: number; y: number; val: number; idx: number }[] = [];
+          {/* Layer 1: Individual Test Data Lines (Colored by Date, thin translucent lines, interactive hover) */}
+          {showRawLines && (() => {
+            const baseOpacity = showDailyAvgLines || showConfigAvgLines ? 0.32 : 0.78;
+            const baseStrokeWidth = showDailyAvgLines || showConfigAvgLines ? 1.25 : 1.8;
 
-              items.forEach((item, idx) => {
-                const val = item.recordValues[rec.id];
-                if (val !== undefined && val !== null) {
-                  const x = getItemX(idx);
-                  const y = getYPos(val);
-                  points.push({ x, y, val, idx });
-                }
-              });
-
-              if (points.length === 0) return null;
-
-              const polylinePoints = points.map((p) => `${p.x},${p.y}`).join(" ");
-              const lineOpacity = isFailRecordHovered
-                ? 0.95
-                : isAnyFailHovered
-                ? 0.1
-                : isOtherDateHovered || isOtherConfigHovered
-                ? 0.07
-                : isConfigHovered
-                ? 0.85
-                : isDateHovered
-                ? 0.55
-                : showDailyAvgLines || showConfigAvgLines
-                ? 0.32
-                : 0.78;
-              const strokeWidth = isFailRecordHovered
-                ? 2.6
-                : isConfigHovered
-                ? 2.1
-                : isDateHovered
-                ? 1.8
-                : showDailyAvgLines || showConfigAvgLines
-                ? 1.25
-                : 1.8;
-
+            // Static PPT export branch (may render non-active categories)
+            if (isExport) {
               return (
-                <g key={rec.id} className="transition-opacity duration-150">
-                  <polyline
-                    points={polylinePoints}
-                    fill="none"
-                    stroke={isFailRecordHovered ? "#dc2626" : color}
-                    strokeWidth={strokeWidth}
-                    strokeOpacity={lineOpacity}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
+                <g>
+                  {plotRecords.map((rec) => {
+                    if (hiddenDateMap[rec.dateKey] || hiddenConfigMap[rec.configKey]) return null;
+                    const color = dateColorMap[rec.dateKey];
+                    const pts: string[] = [];
+                    for (let idx = 0; idx < items.length; idx++) {
+                      const val = items[idx].recordValues[rec.id];
+                      if (val !== undefined && val !== null) {
+                        pts.push(`${getItemX(idx).toFixed(1)},${getYPos(val).toFixed(1)}`);
+                      }
+                    }
+                    if (pts.length === 0) return null;
+                    return (
+                      <polyline
+                        key={rec.id}
+                        points={pts.join(" ")}
+                        fill="none"
+                        stroke={color}
+                        strokeWidth={baseStrokeWidth}
+                        strokeOpacity={baseOpacity}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    );
+                  })}
                 </g>
               );
-            })}
+            }
+
+            // Interactive main chart: O(1) X-column snap + nearest-Y lookup on a single hit rect
+            const handleRawLinesHover = (e: React.MouseEvent<SVGGElement>) => {
+              const svgEl = e.currentTarget.ownerSVGElement;
+              if (!svgEl || items.length === 0 || activeRawLineGeometry.lines.length === 0) return;
+              const rect = svgEl.getBoundingClientRect();
+              if (rect.width <= 0 || rect.height <= 0) return;
+
+              const mouseSvgX = ((e.clientX - rect.left) / rect.width) * svgWidth;
+              const mouseSvgY = ((e.clientY - rect.top) / rect.height) * chartHeight;
+
+              const closestIdx =
+                items.length <= 1
+                  ? 0
+                  : Math.max(
+                      0,
+                      Math.min(
+                        items.length - 1,
+                        Math.round((mouseSvgX - marginLeft) / (plotWidth / (items.length - 1)))
+                      )
+                    );
+
+              const targetItem = items[closestIdx];
+              let bestRecId: string | null = null;
+              let bestY = 0;
+              let minYDist = Infinity;
+
+              const visibleLines = activeRawLineGeometry.lines;
+              for (let i = 0; i < visibleLines.length; i++) {
+                const line = visibleLines[i];
+                const val = targetItem.recordValues[line.id];
+                if (val === undefined || val === null) continue;
+                const yPos = getYPos(val);
+                const dy = Math.abs(yPos - mouseSvgY);
+                if (dy < minYDist) {
+                  minYDist = dy;
+                  bestRecId = line.id;
+                  bestY = yPos;
+                }
+              }
+
+              if (!bestRecId || minYDist > 26) {
+                setHoveredRawPoint((prev) => (prev === null ? prev : null));
+                return;
+              }
+
+              const nextSvgX = getItemX(closestIdx);
+              setHoveredItemIdx((prev) => (prev === closestIdx ? prev : closestIdx));
+              setHoveredAvgPoint((prev) => (prev === null ? prev : null));
+              setHoveredFailPoint((prev) => (prev === null ? prev : null));
+              setHoveredRawPoint((prev) =>
+                prev &&
+                prev.recordId === bestRecId &&
+                prev.itemIdx === closestIdx &&
+                Math.abs(prev.svgY - bestY) < 0.2
+                  ? prev
+                  : {
+                      recordId: bestRecId,
+                      itemIdx: closestIdx,
+                      svgX: nextSvgX,
+                      svgY: bestY,
+                      svgWidth,
+                      svgHeight: chartHeight,
+                    }
+              );
+            };
+
+            const hasAnyHighlight = Boolean(
+              hoveredFailPoint || hoveredRawPoint || hoveredDate !== null || hoveredConfig !== null
+            );
+            const activeHoveredRawRec = hoveredRawPoint
+              ? recordById.get(hoveredRawPoint.recordId) || null
+              : null;
+            const activeHoveredRawLine = hoveredRawPoint
+              ? activeRawLineGeometry.byId.get(hoveredRawPoint.recordId) || null
+              : null;
+
+            return (
+              <g
+                className="cursor-pointer"
+                onMouseEnter={handleRawLinesHover}
+                onMouseMove={handleRawLinesHover}
+                onMouseLeave={() => setHoveredRawPoint((prev) => (prev === null ? prev : null))}
+              >
+                {/* Single transparent hit surface replacing thousands of invisible hit polylines */}
+                <rect
+                  x={marginLeft}
+                  y={marginTop}
+                  width={plotWidth}
+                  height={plotHeight}
+                  fill="transparent"
+                />
+
+                {/* Memoized static raw lines (zero re-render while scrubbing across records) */}
+                <StaticRawLinesLayer
+                  lines={activeRawLineGeometry.lines}
+                  baseOpacity={baseOpacity}
+                  baseStrokeWidth={baseStrokeWidth}
+                  dimmed={hasAnyHighlight}
+                />
+
+                {/* Lightweight overlay rendering ONLY the actively highlighted line(s) */}
+                {hasAnyHighlight && (
+                  <g pointerEvents="none">
+                    {hoveredFailPoint ? (
+                      Array.from(hoveredFailPoint.recordIds).map((recId) => {
+                        const line = activeRawLineGeometry.byId.get(recId);
+                        if (!line) return null;
+                        return (
+                          <polyline
+                            key={`hl-fail-${recId}`}
+                            points={line.points}
+                            fill="none"
+                            stroke="#dc2626"
+                            strokeWidth={2.6}
+                            strokeOpacity={0.95}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        );
+                      })
+                    ) : hoveredRawPoint && activeHoveredRawLine ? (
+                      <polyline
+                        points={activeHoveredRawLine.points}
+                        fill="none"
+                        stroke={activeHoveredRawLine.color}
+                        strokeWidth={2.6}
+                        strokeOpacity={0.98}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    ) : hoveredConfig !== null ? (
+                      (activeRawLineGeometry.byConfig.get(hoveredConfig) || []).map((line) => (
+                        <polyline
+                          key={`hl-cfg-${line.id}`}
+                          points={line.points}
+                          fill="none"
+                          stroke={line.color}
+                          strokeWidth={2.1}
+                          strokeOpacity={0.85}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      ))
+                    ) : hoveredDate !== null ? (
+                      (activeRawLineGeometry.byDate.get(hoveredDate) || []).map((line) => (
+                        <polyline
+                          key={`hl-date-${line.id}`}
+                          points={line.points}
+                          fill="none"
+                          stroke={line.color}
+                          strokeWidth={1.8}
+                          strokeOpacity={0.55}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      ))
+                    ) : null}
+                  </g>
+                )}
+
+                {/* Highlighted marker dot for the actively hovered single record point */}
+                {hoveredRawPoint && activeHoveredRawRec && (
+                  <g pointerEvents="none">
+                    <circle
+                      cx={hoveredRawPoint.svgX}
+                      cy={hoveredRawPoint.svgY}
+                      r={9}
+                      fill={dateColorMap[activeHoveredRawRec.dateKey]}
+                      fillOpacity={0.22}
+                      stroke={dateColorMap[activeHoveredRawRec.dateKey]}
+                      strokeWidth="1.5"
+                    />
+                    <circle
+                      cx={hoveredRawPoint.svgX}
+                      cy={hoveredRawPoint.svgY}
+                      r={4.8}
+                      fill={dateColorMap[activeHoveredRawRec.dateKey]}
+                      stroke="#ffffff"
+                      strokeWidth="1.8"
+                    />
+                  </g>
+                )}
+              </g>
+            );
+          })()}
 
           {/* Layer 2: Daily Average Thick Lines (Same color as the Date, rendered prominently on top) */}
           {showDailyAvgLines &&
@@ -1223,6 +1557,7 @@ export default function GrrView({
                 const targetItem = items[closest.idx];
                 setHoveredDate(dateKey);
                 setHoveredItemIdx(closest.idx);
+                setHoveredRawPoint(null);
                 setHoveredAvgPoint({
                   type: "date",
                   label: dateKey,
@@ -1377,6 +1712,7 @@ export default function GrrView({
                 const targetItem = items[closest.idx];
                 setHoveredConfig(cfg);
                 setHoveredItemIdx(closest.idx);
+                setHoveredRawPoint(null);
                 setHoveredAvgPoint({
                   type: "config",
                   label: cfg,
@@ -1568,6 +1904,7 @@ export default function GrrView({
               const matchedEntries = exactMatches.length > 0 ? exactMatches : [targetPt];
               setHoveredItemIdx(idx);
               setHoveredAvgPoint(null);
+              setHoveredRawPoint(null);
               setHoveredFailPoint({
                 pointKey: targetPt.pointKey,
                 itemIdx: idx,
@@ -1693,8 +2030,213 @@ export default function GrrView({
           </text>
         </svg>
 
+        {/* Floating Interactive Tooltip for Hovered Single Data Line (Ranked Distribution Card) */}
+        {!isExport && !hoveredFailPoint && hoveredRawPoint && items[hoveredRawPoint.itemIdx] && (() => {
+          const item = items[hoveredRawPoint.itemIdx];
+          const hoveredRec = recordById.get(hoveredRawPoint.recordId);
+          if (!hoveredRec) return null;
+
+          // Gather all visible records with valid values at this item, sorted descending by value
+          const allEntries: {
+            recordId: string;
+            sn: string;
+            dateKey: string;
+            timeRaw: string;
+            val: number;
+            color: string;
+            isFail: boolean;
+          }[] = [];
+
+          for (let rIdx = 0; rIdx < plotRecords.length; rIdx++) {
+            const rec = plotRecords[rIdx];
+            if (hiddenDateMap[rec.dateKey] || hiddenConfigMap[rec.configKey]) continue;
+            const val = item.recordValues[rec.id];
+            if (val === undefined || val === null) continue;
+            const isFail =
+              (item.lsl !== null && val < item.lsl) || (item.usl !== null && val > item.usl);
+            allEntries.push({
+              recordId: rec.id,
+              sn: rec.sn,
+              dateKey: rec.dateKey,
+              timeRaw: rec.timeRaw,
+              val,
+              color: dateColorMap[rec.dateKey],
+              isFail,
+            });
+          }
+
+          if (allEntries.length === 0) return null;
+
+          allEntries.sort((a, b) => {
+            if (b.val !== a.val) return b.val - a.val;
+            return (a.timeRaw || a.dateKey).localeCompare(b.timeRaw || b.dateKey) || a.sn.localeCompare(b.sn);
+          });
+
+          const totalN = allEntries.length;
+          const hoveredRank = allEntries.findIndex((e) => e.recordId === hoveredRawPoint.recordId);
+
+          const included = new Set<number>();
+          if (totalN <= 14) {
+            for (let i = 0; i < totalN; i++) included.add(i);
+          } else {
+            // Top 4 highest values
+            for (let i = 0; i < Math.min(4, totalN); i++) included.add(i);
+            // Active hovered record
+            if (hoveredRank >= 0) included.add(hoveredRank);
+            // Bottom FAIL entries (up to 9), or bottom 3 lowest entries if no FAILs
+            const failIndices: number[] = [];
+            for (let i = 0; i < totalN; i++) {
+              if (allEntries[i].isFail) failIndices.push(i);
+            }
+            if (failIndices.length > 0) {
+              const tailFails = failIndices.slice(-9);
+              tailFails.forEach((fi) => included.add(fi));
+            } else {
+              for (let i = Math.max(0, totalN - 3); i < totalN; i++) included.add(i);
+            }
+          }
+
+          const sortedShown = Array.from(included).sort((a, b) => a - b);
+          // Fill single-item gaps directly instead of showing "1 more between"
+          const displayBlocks: ({ type: "entry"; idx: number } | { type: "gap"; count: number })[] = [];
+          for (let k = 0; k < sortedShown.length; k++) {
+            const currIdx = sortedShown[k];
+            if (k > 0) {
+              const prevIdx = sortedShown[k - 1];
+              const gap = currIdx - prevIdx - 1;
+              if (gap === 1) {
+                displayBlocks.push({ type: "entry", idx: prevIdx + 1 });
+              } else if (gap > 1) {
+                displayBlocks.push({ type: "gap", count: gap });
+              }
+            }
+            displayBlocks.push({ type: "entry", idx: currIdx });
+          }
+
+          const hoveredDateStat = item.dateStats[hoveredRec.dateKey];
+          const hoveredDateShort = formatShortMonthDay(hoveredRec.dateKey);
+
+          const rawLeftPct = (hoveredRawPoint.svgX / hoveredRawPoint.svgWidth) * 100;
+          const rawTopPct = (hoveredRawPoint.svgY / hoveredRawPoint.svgHeight) * 100;
+
+          const placeRight = rawLeftPct < 56;
+          const leftPct = placeRight
+            ? Math.min(rawLeftPct + 2.0, 62)
+            : Math.max(rawLeftPct - 2.0, 38);
+          const tx = placeRight ? "0%" : "-100%";
+
+          let topPct = rawTopPct;
+          let ty = "-50%";
+          if (displayBlocks.length >= 9 || rawTopPct < 28) {
+            topPct = 2;
+            ty = "0%";
+          } else if (rawTopPct > 72) {
+            topPct = 98;
+            ty = "-100%";
+          }
+
+          return (
+            <div
+              className="pointer-events-none absolute z-30 bg-white/95 backdrop-blur-xs text-slate-800 text-xs rounded-lg shadow-xl px-3.5 py-2.5 border border-slate-200/90 whitespace-nowrap min-w-[290px]"
+              style={{
+                left: `${leftPct}%`,
+                top: `${topPct}%`,
+                transform: `translate(${tx}, ${ty})`,
+              }}
+            >
+              {/* Header: Full test item name */}
+              <div className="font-semibold text-[13px] text-slate-900 leading-snug mb-1.5">
+                {item.header || item.displayTitle}
+              </div>
+
+              {/* Spec Limit & Date Mean summary rows */}
+              <div className="space-y-0.5 text-[12px] pb-1.5 mb-1.5 border-b border-slate-200/80 tabular-nums">
+                {(item.lsl !== null || item.usl !== null) && (
+                  <div className="flex items-center justify-between gap-6">
+                    <span className="text-slate-500">limit (newest run)</span>
+                    <span className="font-bold text-slate-900">
+                      {item.lsl !== null ? formatCompactLimit(item.lsl) : "-∞"} ...{" "}
+                      {item.usl !== null ? formatCompactLimit(item.usl) : "+∞"}
+                    </span>
+                  </div>
+                )}
+                {hoveredDateStat && (
+                  <div className="flex items-center justify-between gap-6">
+                    <span className="text-slate-500">{hoveredDateShort} mean</span>
+                    <span className="font-bold text-slate-900">
+                      {hoveredDateStat.avg.toFixed(3)}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Ranked list of measurements at this item */}
+              <div className="space-y-0.5 text-[12px] leading-[1.35] tabular-nums">
+                {displayBlocks.map((block, bIdx) => {
+                  if (block.type === "gap") {
+                    return (
+                      <div
+                        key={`gap_${bIdx}`}
+                        className="italic text-[11px] text-slate-500 py-0.5"
+                      >
+                        {block.count} more between
+                      </div>
+                    );
+                  }
+
+                  const entry = allEntries[block.idx];
+                  const isHoveredRow = entry.recordId === hoveredRawPoint.recordId;
+                  const formattedVal = entry.isFail
+                    ? `${
+                        Math.abs(entry.val) >= 100 || Number.isInteger(entry.val)
+                          ? entry.val.toFixed(1)
+                          : entry.val.toFixed(2)
+                      } FAIL`
+                    : entry.val.toFixed(2);
+
+                  return (
+                    <div
+                      key={entry.recordId}
+                      className={`flex items-center justify-between gap-6 rounded px-0.5 ${
+                        isHoveredRow ? "bg-slate-100/90" : ""
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full inline-block shrink-0"
+                          style={{ backgroundColor: entry.color }}
+                        />
+                        <span
+                          className={
+                            isHoveredRow
+                              ? "font-bold text-slate-950"
+                              : "text-slate-600"
+                          }
+                        >
+                          {formatShortDateTime(entry.timeRaw, entry.dateKey)} {entry.sn}
+                        </span>
+                      </span>
+                      <span
+                        className={
+                          entry.isFail
+                            ? "font-semibold text-red-600"
+                            : isHoveredRow
+                            ? "font-semibold text-slate-900"
+                            : "font-bold text-slate-900"
+                        }
+                      >
+                        {formattedVal}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()}
+
         {/* Floating Interactive Tooltip for Hovered Daily Avg / Config Avg Line */}
-        {!isExport && !hoveredFailPoint && hoveredAvgPoint && (() => {
+        {!isExport && !hoveredFailPoint && !hoveredRawPoint && hoveredAvgPoint && (() => {
           const rawLeftPct = (hoveredAvgPoint.svgX / hoveredAvgPoint.svgWidth) * 100;
           const rawTopPct = (hoveredAvgPoint.svgY / hoveredAvgPoint.svgHeight) * 100;
 
@@ -2137,7 +2679,10 @@ export default function GrrView({
                 onChange={(e) => {
                   const checked = e.target.checked;
                   setShowRawLines(checked);
-                  if (!checked) setHoveredFailPoint(null);
+                  if (!checked) {
+                    setHoveredFailPoint(null);
+                    setHoveredRawPoint(null);
+                  }
                 }}
                 className="rounded border-gray-300 text-blue-600 focus:ring-blue-500 w-3.5 h-3.5 cursor-pointer"
               />

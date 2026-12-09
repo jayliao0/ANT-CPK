@@ -1763,6 +1763,19 @@ export default function WifiSettingView({
                 <span>包含子資料夾</span>
               </label>
 
+              <label
+                className="flex items-center gap-1.5 cursor-pointer select-none pt-2"
+                title="勾選後僅讀取 .xlsx / .xls 檔，略過資料夾內所有 .csv 檔以大幅加速掃描"
+              >
+                <input
+                  type="checkbox"
+                  checked={Boolean(localConfig.autoFolder?.excelOnly)}
+                  onChange={(e) => handleAutoFolderChange({ excelOnly: e.target.checked })}
+                  className="w-3.5 h-3.5 text-emerald-600 rounded border-gray-300 accent-emerald-600 cursor-pointer"
+                />
+                <span>僅讀取 Excel（略過 CSV）</span>
+              </label>
+
               <label className="flex items-center gap-1.5 cursor-pointer select-none pt-2">
                 <input
                   type="checkbox"

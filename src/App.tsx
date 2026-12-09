@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState, useRef, useMemo, useEffect, useLayoutEffect, useTransition, useCallback, type ChangeEvent, type DragEvent } from "react";
+import { memo, useState, useRef, useMemo, useEffect, useLayoutEffect, useTransition, useCallback, type ChangeEvent, type DragEvent } from "react";
 import { limitRows, tableHeaders, TableRow } from "./data";
 import * as XLSX from "xlsx";
 import ExcelJS from "exceljs";
@@ -15,6 +15,7 @@ import ChartView from "./components/ChartView";
 import CompareView from "./components/CompareView";
 import GrrView from "./components/GrrView";
 import GoldenView from "./components/GoldenView";
+import KeepAliveTab from "./components/KeepAliveTab";
 import LteSettingView, {
   LteFullConfig,
   loadLteFullConfig,
@@ -71,14 +72,21 @@ import {
   setCachedFolderFiles,
   clearDirectoryHandle,
   getFileFingerprint,
+  isExcelOnlyFilename,
   isExcelOrCsvFilename,
   extractExcelFilesFromDataTransfer,
 } from "./utils/folderSync";
 
+const MemoChartView = memo(ChartView);
+const MemoCpkView = memo(CpkView);
+const MemoCompareView = memo(CompareView);
+const MemoGrrView = memo(GrrView);
+const MemoGoldenView = memo(GoldenView);
+
 type TabType = "LTE DATA" | "LTE CHART" | "LTE CPK" | "LTE Setting";
 type LteSubView = "LTE RAW DATA" | "LTE ANT0 TX" | "LTE ANT0 RX" | "LTE ANT1 TX";
 type WifiSubView = "WIFI RAW DATA" | "WIFI TX" | "WIFI RX";
-export type ThresholdOp = ">=" | ">" | "<=" | "<" | "=";
+export type ThresholdOp = ">=" | ">" | "<=" | "<" | "=" | "between" | "not_between";
 
 export default function App() {
   const [modePrefix, setModePrefix] = useState<string>(() => {
@@ -173,6 +181,7 @@ export default function App() {
     "LTE ANT0 RX": "",
     "LTE ANT1 TX": "",
   });
+  const [lteThresholdMaxs, setLteThresholdMaxs] = useState<Record<string, string>>({});
   const [lteThresholdOps, setLteThresholdOps] = useState<Record<string, ThresholdOp>>({
     "LTE ANT0 TX": ">=",
     "LTE ANT0 RX": "<=",
@@ -182,6 +191,7 @@ export default function App() {
     "WIFI TX": "",
     "WIFI RX": "",
   });
+  const [wifiThresholdMaxs, setWifiThresholdMaxs] = useState<Record<string, string>>({});
   const [wifiThresholdOps, setWifiThresholdOps] = useState<Record<string, ThresholdOp>>({
     "WIFI TX": ">=",
     "WIFI RX": "<=",
@@ -248,6 +258,10 @@ export default function App() {
   const isScanningFolderRef = useRef<boolean>(false);
   const folderFallbackInputRef = useRef<HTMLInputElement>(null);
   const importedFileFingerprintsRef = useRef<{ lte: Set<string>; wifi: Set<string> }>({
+    lte: new Set<string>(),
+    wifi: new Set<string>(),
+  });
+  const importedRelativePathsRef = useRef<{ lte: Set<string>; wifi: Set<string> }>({
     lte: new Set<string>(),
     wifi: new Set<string>(),
   });
@@ -479,11 +493,9 @@ export default function App() {
     return base;
   }, [modePrefix, currentSubTabs, wifiConfig.useModePrefix]);
 
-  // For data display and export on DATA tab, determine which sub-view to show
-  const effectiveTab =
-    activeTab.endsWith("DATA")
-      ? (isWifiTab ? wifiSubView : lteSubView)
-      : activeTab;
+  // For data display and export on DATA tab, keep effectiveTab tied to the selected DATA sub-view
+  // so switching main tabs (CHART/CPK/Compare/Plot/Golden) does not invalidate dataOnly/visibleHeaders memos.
+  const effectiveTab = isWifiTab ? wifiSubView : lteSubView;
 
   const activeItemRules = useMemo(() => {
     return isWifiTab
@@ -982,11 +994,23 @@ export default function App() {
       thresholdStr: string,
       op: ThresholdOp,
       tabHeaders: string[],
-      rules: ItemRule[]
+      rules: ItemRule[],
+      thresholdMaxStr = ""
     ) => {
+      const isRangeOp = op === "between" || op === "not_between";
       if (!thresholdStr || thresholdStr.trim() === "") return true;
       const parsedThreshold = parseFloat(thresholdStr);
       if (isNaN(parsedThreshold)) return true;
+
+      let rangeLo = parsedThreshold;
+      let rangeHi = parsedThreshold;
+      if (isRangeOp) {
+        if (!thresholdMaxStr || thresholdMaxStr.trim() === "") return true;
+        const parsedMax = parseFloat(thresholdMaxStr);
+        if (isNaN(parsedMax)) return true;
+        rangeLo = Math.min(parsedThreshold, parsedMax);
+        rangeHi = Math.max(parsedThreshold, parsedMax);
+      }
 
       for (let i = 0; i < tabHeaders.length; i++) {
         const header = tabHeaders[i];
@@ -1013,6 +1037,12 @@ export default function App() {
                   break;
                 case "=":
                   pass = Math.abs(num - parsedThreshold) < 1e-4;
+                  break;
+                case "between":
+                  pass = num >= rangeLo && num <= rangeHi;
+                  break;
+                case "not_between":
+                  pass = num < rangeLo || num > rangeHi;
                   break;
                 default:
                   pass = num >= parsedThreshold;
@@ -1252,11 +1282,13 @@ export default function App() {
 
     // Precompute active threshold checks once outside row loop
     const currentThresholds = isWifiTab ? wifiThresholds : lteThresholds;
+    const currentThresholdMaxs = isWifiTab ? wifiThresholdMaxs : lteThresholdMaxs;
     const currentOps = isWifiTab ? wifiThresholdOps : lteThresholdOps;
     const p = modePrefix.trim() || (isWifiTab ? "WIFI" : "LTE");
     const activeThresholdChecks: {
       key: string;
       val: string;
+      maxVal: string;
       op: ThresholdOp;
       tabHeaders: string[];
     }[] = [];
@@ -1268,13 +1300,27 @@ export default function App() {
         (currentThresholds as any)[st.name] ??
         (isWifiTab ? (wifiThresholds as any)["WIFI " + st.name] : (lteThresholds as any)["LTE " + st.name]) ??
         "";
+      const thresholdMaxVal =
+        currentThresholdMaxs[key] ??
+        (currentThresholdMaxs as any)[st.name] ??
+        (isWifiTab ? (wifiThresholdMaxs as any)["WIFI " + st.name] : (lteThresholdMaxs as any)["LTE " + st.name]) ??
+        "";
+      const defaultOp: ThresholdOp = st.name.toUpperCase().includes("RX") ? "<=" : ">=";
+      const op: ThresholdOp = currentOps[key] || (currentOps as any)[st.name] || defaultOp;
+      const isRangeOp = op === "between" || op === "not_between";
+      const hasVal = thresholdVal !== "" && thresholdVal !== undefined && thresholdVal !== null;
+      const hasMaxVal = thresholdMaxVal !== "" && thresholdMaxVal !== undefined && thresholdMaxVal !== null;
 
-      if (thresholdVal !== "" && thresholdVal !== undefined && thresholdVal !== null) {
-        const defaultOp: ThresholdOp = st.name.toUpperCase().includes("RX") ? "<=" : ">=";
-        const op: ThresholdOp = currentOps[key] || (currentOps as any)[st.name] || defaultOp;
+      if (hasVal && (!isRangeOp || hasMaxVal)) {
         const h1 = getHeadersForTab(key);
         const tabHeaders = h1.length > 0 ? h1 : getHeadersForTab(st.name);
-        activeThresholdChecks.push({ key, val: String(thresholdVal), op, tabHeaders });
+        activeThresholdChecks.push({
+          key,
+          val: String(thresholdVal),
+          maxVal: String(thresholdMaxVal),
+          op,
+          tabHeaders,
+        });
       }
     }
 
@@ -1311,7 +1357,7 @@ export default function App() {
 
       for (let i = 0; i < activeThresholdChecks.length; i++) {
         const chk = activeThresholdChecks[i];
-        if (!passesTabThreshold(row, chk.key, chk.val, chk.op, chk.tabHeaders, activeItemRules)) {
+        if (!passesTabThreshold(row, chk.key, chk.val, chk.op, chk.tabHeaders, activeItemRules, chk.maxVal)) {
           return false;
         }
       }
@@ -1331,6 +1377,8 @@ export default function App() {
     modePrefix,
     lteThresholds,
     wifiThresholds,
+    lteThresholdMaxs,
+    wifiThresholdMaxs,
     lteThresholdOps,
     wifiThresholdOps,
     activeItemRules,
@@ -1578,10 +1626,11 @@ export default function App() {
 
   const renderThresholdBadges = () => {
     const currentThresholds = isWifiTab ? wifiThresholds : lteThresholds;
+    const currentThresholdMaxs = isWifiTab ? wifiThresholdMaxs : lteThresholdMaxs;
     const currentOps = isWifiTab ? wifiThresholdOps : lteThresholdOps;
     const p = modePrefix.trim() || (isWifiTab ? "WIFI" : "LTE");
 
-    const activeList: { name: string; op: string; val: string }[] = [];
+    const activeList: string[] = [];
     currentSubTabs.forEach((st) => {
       const key = `${p} ${st.name}`;
       const val =
@@ -1589,10 +1638,25 @@ export default function App() {
         (currentThresholds as any)[st.name] ??
         (isWifiTab ? (wifiThresholds as any)["WIFI " + st.name] : (lteThresholds as any)["LTE " + st.name]) ??
         "";
-      if (val !== "" && val !== undefined && val !== null) {
-        const defaultOp: ThresholdOp = st.name.toUpperCase().includes("RX") ? "<=" : ">=";
-        const op = currentOps[key] || (currentOps as any)[st.name] || defaultOp;
-        activeList.push({ name: st.name, op, val });
+      const maxVal =
+        currentThresholdMaxs[key] ??
+        (currentThresholdMaxs as any)[st.name] ??
+        (isWifiTab ? (wifiThresholdMaxs as any)["WIFI " + st.name] : (lteThresholdMaxs as any)["LTE " + st.name]) ??
+        "";
+      const defaultOp: ThresholdOp = st.name.toUpperCase().includes("RX") ? "<=" : ">=";
+      const op: ThresholdOp = currentOps[key] || (currentOps as any)[st.name] || defaultOp;
+      const isRangeOp = op === "between" || op === "not_between";
+      const hasVal = val !== "" && val !== undefined && val !== null;
+      const hasMaxVal = maxVal !== "" && maxVal !== undefined && maxVal !== null;
+
+      if (hasVal && (!isRangeOp || hasMaxVal)) {
+        if (op === "between") {
+          activeList.push(`${st.name} 介於 ${val} ~ ${maxVal}`);
+        } else if (op === "not_between") {
+          activeList.push(`${st.name} 不介於 ${val} ~ ${maxVal}`);
+        } else {
+          activeList.push(`${st.name} ${op} ${val}`);
+        }
       }
     });
 
@@ -1600,7 +1664,7 @@ export default function App() {
 
     return (
       <span className="text-amber-700 font-semibold ml-1">
-        (已篩選門檻: {activeList.map((t) => `${t.name} ${t.op} ${t.val}`).join(", ")})
+        (已篩選門檻: {activeList.join(", ")})
       </span>
     );
   };
@@ -1846,8 +1910,23 @@ export default function App() {
         ? wifiConfig.itemRules
         : lteConfig.itemRules;
 
-    const metaCols = visibleHeaders.filter((h) => isMetaHeader(h));
-    const rfCols = visibleHeaders.filter((h) => !isMetaHeader(h));
+    const faMetaCols: ("Time" | "Station" | "SN" | "Config" | "Phase")[] = [
+      "Time",
+      "Station",
+      "SN",
+      "Config",
+      "Phase",
+    ];
+    const excludedFaCols = new Set([
+      "box",
+      "mode",
+      "result",
+      "overall_result",
+      "test_result",
+    ]);
+    const rfCols = visibleHeaders.filter(
+      (h) => !isMetaHeader(h) && !excludedFaCols.has(h.trim().toLowerCase())
+    );
     const faBlankCols = [
       "Current",
       "Justification",
@@ -1855,7 +1934,45 @@ export default function App() {
       "Failure mode",
       "FA Result",
       "CA",
+      "Status",
+      "DRI",
+      "Bugnizer",
+      "Close date",
     ];
+
+    const getFaMetaVal = (
+      r: TableRow,
+      field: "Time" | "Station" | "SN" | "Config" | "Phase"
+    ): string => {
+      const keys = Object.keys(r);
+      if (field === "Time") {
+        const k = keys.find((key) => {
+          const lk = key.trim().toLowerCase();
+          return lk === "time" || lk === "start_time" || lk === "test_time";
+        });
+        return String((k ? r[k] : r["Time"]) ?? getRowValue(r, "Time", currentRules) ?? "").trim();
+      }
+      if (field === "Station") {
+        const k = keys.find((key) => key.trim().toLowerCase() === "station");
+        const direct = k ? String(r[k] ?? "").trim() : "";
+        return direct || getRowStation(r);
+      }
+      if (field === "SN") {
+        const k = keys.find((key) => {
+          const lk = key.trim().toLowerCase();
+          return lk === "sn" || lk === "dut_sn";
+        });
+        return String((k ? r[k] : r["SN"]) ?? getRowValue(r, "SN", currentRules) ?? "").trim();
+      }
+      if (field === "Config") {
+        const k = keys.find((key) => key.trim().toLowerCase() === "config");
+        const direct = k ? String(r[k] ?? "").trim() : "";
+        return direct || getRowConfig(r);
+      }
+      const k = keys.find((key) => key.trim().toLowerCase() === "phase");
+      const direct = k ? String(r[k] ?? "").trim() : "";
+      return direct || getRowPhase(r);
+    };
 
     const formatRfHeaderTitle = (h: string) => {
       const isUserRuleTitle = ruleList.some(
@@ -1867,7 +1984,7 @@ export default function App() {
 
     const exportHeaders = [
       "No.",
-      ...metaCols,
+      ...faMetaCols,
       ...faBlankCols,
       ...rfCols.map(formatRfHeaderTitle),
     ];
@@ -1900,26 +2017,20 @@ export default function App() {
     // Row 1: Header row
     worksheet.addRow(exportHeaders);
 
-    // Freeze header row and columns up to PHASE (fallback to SN)
+    // Freeze header row and columns up to Phase
     const phaseExportIdx = exportHeaders.findIndex(
       (h) => h.trim().toLowerCase() === "phase"
     );
-    const snExportIdx = exportHeaders.findIndex((h) => h === "SN");
-    const freezeSplitCol =
-      phaseExportIdx !== -1
-        ? phaseExportIdx + 1
-        : snExportIdx !== -1
-        ? snExportIdx + 1
-        : 1;
+    const freezeSplitCol = phaseExportIdx !== -1 ? phaseExportIdx + 1 : 1;
     worksheet.views = [{ state: "frozen", xSplit: freezeSplitCol, ySplit: 1 }];
 
-    // Row 2: MAX row, Row 3: MIN row ("MAX" / "MIN" placed in first metadata column, or Col A if no metadata)
-    const labelColIndex = metaCols.length > 0 ? 1 : 0;
+    // Row 2: MAX row, Row 3: MIN row ("MAX" / "MIN" placed in Time column)
+    const labelColIndex = 1;
 
     const buildLimitRow = (label: "MAX" | "MIN", limitSource: TableRow) => {
       const rowArr: (string | number)[] = new Array(exportHeaders.length).fill("");
       rowArr[labelColIndex] = label;
-      const rfStartIdx = 1 + metaCols.length + faBlankCols.length;
+      const rfStartIdx = 1 + faMetaCols.length + faBlankCols.length;
       rfCols.forEach((h, idx) => {
         const val = getRowValue(limitSource, h, currentRules);
         if (val !== undefined && val !== null && String(val).trim() !== "") {
@@ -1954,29 +2065,11 @@ export default function App() {
       // Col 0: No.
       rowValues.push(dataIdx + 1);
 
-      // Metadata columns
-      metaCols.forEach((mh, mIdx) => {
+      // Fixed Metadata columns: Time, Station, SN, Config, Phase
+      faMetaCols.forEach((mh, mIdx) => {
         const colPos = 1 + mIdx;
-        const isResultCol = mh.trim().toLowerCase() === "result";
-        const rawVal = isResultCol
-          ? getRowResult(row) || row[mh] || ""
-          : row[mh] || getRowValue(row, mh, currentRules) || "";
-        const strVal = String(rawVal).trim();
+        const strVal = getFaMetaVal(row, mh);
         rowValues.push(strVal);
-
-        if (isResultCol && strVal) {
-          const resUpper = strVal.toUpperCase();
-          if (resUpper.includes("SCOF") || resUpper.includes("COF")) {
-            orangeColIndices.push(colPos);
-          } else if (
-            resUpper.includes("FAIL") ||
-            resUpper === "NG" ||
-            resUpper === "NA" ||
-            resUpper === "N/A"
-          ) {
-            redColIndices.push(colPos);
-          }
-        }
         if (strVal.length + 2 > colWidths[colPos]) {
           colWidths[colPos] = Math.min(strVal.length + 2, 28);
         }
@@ -1984,13 +2077,13 @@ export default function App() {
 
       // FA blank columns
       faBlankCols.forEach((_, fIdx) => {
-        const colPos = 1 + metaCols.length + fIdx;
+        const colPos = 1 + faMetaCols.length + fIdx;
         rowValues.push("");
         colWidths[colPos] = Math.max(colWidths[colPos], 16);
       });
 
       // RF columns
-      const rfStartIdx = 1 + metaCols.length + faBlankCols.length;
+      const rfStartIdx = 1 + faMetaCols.length + faBlankCols.length;
       rfCols.forEach((h, rIdx) => {
         const colPos = rfStartIdx + rIdx;
         const val = getRowValue(row, h, currentRules);
@@ -2078,6 +2171,7 @@ export default function App() {
     // 全部清空當前分頁的所有機台測試數據，保留規格行，並重置已自動讀取檔案紀錄
     const modeKey = isWifiTab ? "wifi" : "lte";
     importedFileFingerprintsRef.current[modeKey].clear();
+    importedRelativePathsRef.current[modeKey].clear();
     setRows((prev) => {
       const maxRow = prev.find((r) => r["SN"] === "MAX") || { SN: "MAX" };
       const minRow = prev.find((r) => r["SN"] === "MIN") || { SN: "MIN" };
@@ -2698,6 +2792,11 @@ export default function App() {
       if (importedCount > 0) {
         files.forEach((f) => {
           importedFileFingerprintsRef.current[modeKey].add(getFileFingerprint(f));
+          const relPath =
+            (f as any)._folderRelativePath || (f as any).webkitRelativePath || f.name;
+          if (relPath) {
+            importedRelativePathsRef.current[modeKey].add(relPath);
+          }
         });
         setImportNoticeActionSetting(false);
         setImportNotice(
@@ -2864,14 +2963,16 @@ export default function App() {
       saveLteFullConfig(updatedLte);
     }
 
-    const filteredBySub =
+    const excelOnly = Boolean(autoCfg.excelOnly);
+    const filteredBySub = (
       autoCfg.includeSubfolders !== false
         ? allExcel
         : allExcel.filter((f) => {
             const rel = (f as any).webkitRelativePath as string | undefined;
             if (!rel) return true;
             return rel.split("/").filter(Boolean).length <= 2;
-          });
+          })
+    ).filter((f) => (excelOnly ? isExcelOnlyFilename(f.name) : true));
 
     const skipDup = autoCfg.skipDuplicates !== false;
     const known = importedFileFingerprintsRef.current[modeKey];
@@ -2883,8 +2984,8 @@ export default function App() {
       setImportNoticeActionSetting(false);
       setImportNotice(
         filteredBySub.length === 0
-          ? `資料夾「${folderName}」內找不到 Excel / CSV 檔案。`
-          : `資料夾「${folderName}」內共 ${filteredBySub.length} 個 Excel/CSV 檔案，已全數匯入過（無新檔案）。如需重新匯入，請點擊「清空數據」或於 Setting 取消勾選「自動略過已匯入過的相同檔案」。`
+          ? `資料夾「${folderName}」內找不到 ${excelOnly ? "Excel (.xlsx/.xls)" : "Excel / CSV"} 檔案。`
+          : `資料夾「${folderName}」內共 ${filteredBySub.length} 個檔案，已全數匯入過（無新檔案）。如需重新匯入，請點擊「清空數據」或於 Setting 取消勾選「自動略過已匯入過的相同檔案」。`
       );
       setTimeout(() => setImportNotice(""), 6000);
       return;
@@ -2916,12 +3017,28 @@ export default function App() {
 
       const skipDup = autoCfg.skipDuplicates !== false;
       const includeSubs = autoCfg.includeSubfolders !== false;
+      const excelOnly = Boolean(autoCfg.excelOnly);
+      const fileTypeLabel = excelOnly ? "Excel (.xlsx/.xls)" : "Excel / CSV";
       const known = importedFileFingerprintsRef.current[modeKey];
+      const knownRelPaths = importedRelativePathsRef.current[modeKey];
 
       const stopScanning = () => {
         isScanningFolderRef.current = false;
         setIsScanningFolder(false);
         setScanStatusText("");
+      };
+
+      const formatProgressLabel = (info: {
+        phase: "listing" | "reading";
+        foundFiles: number;
+        loadedFiles: number;
+        skippedKnown: number;
+      }) => {
+        if (info.phase === "listing") {
+          const totalFound = info.foundFiles + info.skippedKnown;
+          return totalFound > 0 ? `掃描中 (${totalFound})` : "掃描目錄中...";
+        }
+        return `讀取中 (${info.loadedFiles}/${info.foundFiles})`;
       };
 
       try {
@@ -2940,38 +3057,41 @@ export default function App() {
               setScanStatusText("掃描中...");
               setImportNoticeActionSetting(false);
               setImportNotice(
-                `正在掃描資料夾「${autoCfg.folderPath || handle.name}」${includeSubs ? "（含子資料夾）" : ""}...`
+                `正在高速掃描資料夾「${autoCfg.folderPath || handle.name}」${includeSubs ? "（含子資料夾）" : ""}...`
               );
             }
 
-            const folderFiles = await readExcelFilesFromDirectoryHandle(
-              handle,
-              includeSubs,
-              (_dirs, found) => {
-                if (!silent) {
-                  setScanStatusText(`掃描中 (${found})`);
-                }
-              }
-            );
+            const { files: folderFiles, skippedKnown } =
+              await readExcelFilesFromDirectoryHandle(handle, {
+                includeSubfolders: includeSubs,
+                excelOnly,
+                skipRelativePaths: skipDup ? knownRelPaths : undefined,
+                onProgress: (info) => {
+                  if (!silent) {
+                    setScanStatusText(formatProgressLabel(info));
+                  }
+                },
+              });
             stopScanning();
 
             const filesToImport = skipDup
               ? folderFiles.filter((f) => !known.has(getFileFingerprint(f)))
               : folderFiles;
+            const totalMatched = folderFiles.length + skippedKnown;
 
             if (filesToImport.length === 0) {
               if (!silent) {
-                if (folderFiles.length === 0) {
+                if (totalMatched === 0) {
                   setImportNoticeActionSetting(!includeSubs);
                   setImportNotice(
                     includeSubs
-                      ? `資料夾「${autoCfg.folderPath || handle.name}」（含子資料夾）內找不到任何 Excel / CSV 檔案。`
-                      : `資料夾「${autoCfg.folderPath || handle.name}」最上層找不到 Excel / CSV 檔案。若檔案位於子資料夾內，請至 Setting 勾選「包含子資料夾」。`
+                      ? `資料夾「${autoCfg.folderPath || handle.name}」（含子資料夾）內找不到任何 ${fileTypeLabel} 檔案。`
+                      : `資料夾「${autoCfg.folderPath || handle.name}」最上層找不到 ${fileTypeLabel} 檔案。若檔案位於子資料夾內，請至 Setting 勾選「包含子資料夾」。`
                   );
                 } else {
                   setImportNoticeActionSetting(false);
                   setImportNotice(
-                    `資料夾「${autoCfg.folderPath || handle.name}」目前沒有新的檔案（共 ${folderFiles.length} 個皆已匯入過）。如需重新匯入，請點擊「清空數據」或於 Setting 取消勾選「自動略過已匯入過的相同檔案」。`
+                    `資料夾「${autoCfg.folderPath || handle.name}」目前沒有新的檔案（共 ${totalMatched} 個皆已匯入過）。如需重新匯入，請點擊「清空數據」或於 Setting 取消勾選「自動略過已匯入過的相同檔案」。`
                   );
                   setTimeout(() => setImportNotice(""), 6500);
                 }
@@ -2999,9 +3119,12 @@ export default function App() {
         // 2. 嘗試讀取備援快取的資料夾檔案 (iframe 或不支援 showDirectoryPicker 環境)
         const cached = getCachedFolderFiles(modeKey, includeSubs);
         if (cached && cached.files.length > 0) {
-          const filesToImport = skipDup
-            ? cached.files.filter((f) => !known.has(getFileFingerprint(f)))
+          const cachedMatched = excelOnly
+            ? cached.files.filter((f) => isExcelOnlyFilename(f.name))
             : cached.files;
+          const filesToImport = skipDup
+            ? cachedMatched.filter((f) => !known.has(getFileFingerprint(f)))
+            : cachedMatched;
 
           if (filesToImport.length > 0) {
             await importExcelFiles(filesToImport, {
@@ -3014,7 +3137,7 @@ export default function App() {
           if (silent) return;
           setImportNoticeActionSetting(false);
           setImportNotice(
-            `資料夾「${autoCfg.folderPath || cached.folderName}」目前沒有新的檔案（共 ${cached.files.length} 個皆已匯入過）。如需重新匯入，請點擊「清空數據」或於 Setting 取消勾選「自動略過已匯入過的相同檔案」。`
+            `資料夾「${autoCfg.folderPath || cached.folderName}」目前沒有新的檔案（共 ${cachedMatched.length} 個皆已匯入過）。如需重新匯入，請點擊「清空數據」或於 Setting 取消勾選「自動略過已匯入過的相同檔案」。`
           );
           setTimeout(() => setImportNotice(""), 6500);
           return;
@@ -3054,28 +3177,31 @@ export default function App() {
           setScanStatusText("掃描中...");
           setImportNoticeActionSetting(false);
           setImportNotice(
-            `已綁定資料夾「${pickRes.folderName}」，正在掃描檔案${includeSubs ? "（含子資料夾）" : ""}...`
+            `已綁定資料夾「${pickRes.folderName}」，正在高速掃描檔案${includeSubs ? "（含子資料夾）" : ""}...`
           );
 
-          const folderFiles = await readExcelFilesFromDirectoryHandle(
-            pickRes.handle,
-            includeSubs,
-            (_dirs, found) => {
-              setScanStatusText(`掃描中 (${found})`);
-            }
-          );
+          const { files: folderFiles, skippedKnown } =
+            await readExcelFilesFromDirectoryHandle(pickRes.handle, {
+              includeSubfolders: includeSubs,
+              excelOnly,
+              skipRelativePaths: skipDup ? knownRelPaths : undefined,
+              onProgress: (info) => {
+                setScanStatusText(formatProgressLabel(info));
+              },
+            });
           stopScanning();
 
           const filesToImport = skipDup
             ? folderFiles.filter((f) => !known.has(getFileFingerprint(f)))
             : folderFiles;
+          const totalMatched = folderFiles.length + skippedKnown;
 
           if (filesToImport.length === 0) {
-            setImportNoticeActionSetting(!includeSubs && folderFiles.length === 0);
+            setImportNoticeActionSetting(!includeSubs && totalMatched === 0);
             setImportNotice(
-              folderFiles.length === 0
-                ? `已綁定資料夾「${pickRes.folderName}」，但資料夾內找不到 Excel / CSV 檔案${!includeSubs ? "（若檔案在子資料夾中，請至 Setting 勾選「包含子資料夾」）" : ""}。`
-                : `已綁定資料夾「${pickRes.folderName}」，共 ${folderFiles.length} 個檔案皆已匯入過（無新檔案）。`
+              totalMatched === 0
+                ? `已綁定資料夾「${pickRes.folderName}」，但資料夾內找不到 ${fileTypeLabel} 檔案${!includeSubs ? "（若檔案在子資料夾中，請至 Setting 勾選「包含子資料夾」）" : ""}。`
+                : `已綁定資料夾「${pickRes.folderName}」，共 ${totalMatched} 個檔案皆已匯入過（無新檔案）。`
             );
             return;
           }
@@ -3130,6 +3256,7 @@ export default function App() {
     activeConfig.autoFolder?.enabled,
     activeConfig.autoFolder?.autoPollSeconds,
     activeConfig.autoFolder?.includeSubfolders,
+    activeConfig.autoFolder?.excelOnly,
     activeConfig.autoFolder?.skipDuplicates,
     handleAutoReadFolder,
   ]);
@@ -3145,6 +3272,9 @@ export default function App() {
     }
     const cells = tr.children;
     if (cells.length < frozenEndIdx + 2) return;
+    if (tr.offsetParent === null || cells[0].getBoundingClientRect().width === 0) {
+      return;
+    }
 
     const nextOffsets: number[] = [];
     let accLeft = cells[0].getBoundingClientRect().width;
@@ -3374,6 +3504,60 @@ export default function App() {
     );
   };
 
+  const handleOpenImportFile = useCallback(() => {
+    fileInputRef.current?.click();
+  }, []);
+
+  const handleOpenImportFolder = useCallback(() => {
+    directFolderInputRef.current?.click();
+  }, []);
+
+  const handleIsRowPassingForCpk = useCallback(
+    (row: TableRow) => isRowPassing(row, getHeadersForTab(effectiveTab)),
+    [isRowPassing, getHeadersForTab, effectiveTab]
+  );
+
+  const sharedDateRangeFilter = useMemo(
+    () => (
+      <DateRangeFilter
+        startDate={currentStartDate}
+        endDate={currentEndDate}
+        onStartDateChange={(s) => {
+          setLteStartDate(s);
+          setWifiStartDate(s);
+        }}
+        onEndDateChange={(e) => {
+          setLteEndDate(e);
+          setWifiEndDate(e);
+        }}
+        onRangeChange={(s, e) => {
+          setLteStartDate(s);
+          setWifiStartDate(s);
+          setLteEndDate(e);
+          setWifiEndDate(e);
+        }}
+        onClear={() => {
+          setLteStartDate("");
+          setWifiStartDate("");
+          setLteEndDate("");
+          setWifiEndDate("");
+        }}
+        availableDates={availableDates}
+        dateCounts={dateCounts}
+        totalCount={totalDutCount}
+        filteredCount={dataOnly.length}
+      />
+    ),
+    [
+      currentStartDate,
+      currentEndDate,
+      availableDates,
+      dateCounts,
+      totalDutCount,
+      dataOnly.length,
+    ]
+  );
+
   return (
     <div
       className="h-screen bg-gray-100 flex flex-col font-sans overflow-hidden relative"
@@ -3584,7 +3768,7 @@ export default function App() {
                     }`}
                     title={
                       selectedExportType === "fa"
-                        ? "匯出含 Current / Justification / Failure position / Failure mode / FA Result / CA 欄位與紅字異常標示之 FA 格式 Excel"
+                        ? "匯出含 Current / Justification / Failure position / Failure mode / FA Result / CA / Status / DRI / Bugnizer / Close date 欄位與紅字異常標示之 FA 格式 Excel"
                         : "匯出標準測試數據 Excel 報表"
                     }
                   >
@@ -3749,37 +3933,6 @@ export default function App() {
             const isDataTab =
               !isSettingTab && !isChartTab && !isCpkTab && !isCompareTab && !isGrrTab && !isGoldenTab;
 
-            const sharedDateRangeFilter = (
-              <DateRangeFilter
-                startDate={currentStartDate}
-                endDate={currentEndDate}
-                onStartDateChange={(s) => {
-                  setLteStartDate(s);
-                  setWifiStartDate(s);
-                }}
-                onEndDateChange={(e) => {
-                  setLteEndDate(e);
-                  setWifiEndDate(e);
-                }}
-                onRangeChange={(s, e) => {
-                  setLteStartDate(s);
-                  setWifiStartDate(s);
-                  setLteEndDate(e);
-                  setWifiEndDate(e);
-                }}
-                onClear={() => {
-                  setLteStartDate("");
-                  setWifiStartDate("");
-                  setLteEndDate("");
-                  setWifiEndDate("");
-                }}
-                availableDates={availableDates}
-                dateCounts={dateCounts}
-                totalCount={totalDutCount}
-                filteredCount={dataOnly.length}
-              />
-            );
-
             return (
               <>
                 {/* Setting View (mounted only when active) */}
@@ -3811,131 +3964,120 @@ export default function App() {
                   </div>
                 )}
 
-                {/* CHART View (mounted only when active) */}
-                {isChartTab && (
-                  <div className="flex-1 flex flex-col min-h-0 h-full">
-                    <ChartView
-                      title={`${modePrefix || "LTE"} CHART`}
-                      categories={isWifiTab ? wifiCpkCategories : lteCpkCategories}
-                      rows={dataOnly}
-                      minRow={minRow}
-                      maxRow={maxRow}
-                      getHeadersForTab={getHeadersForTab}
-                      isMetaHeader={isMetaHeader}
-                      onImportClick={() => fileInputRef.current?.click()}
-                      onImportFolderClick={() => directFolderInputRef.current?.click()}
-                      itemRules={activeItemRules}
-                      dateRangeFilterNode={sharedDateRangeFilter}
-                    />
-                  </div>
-                )}
+                {/* CHART View (lazily mounted, kept alive when hidden, auto-refreshes if DATA changes) */}
+                <KeepAliveTab active={isChartTab} enabled={activeConfig.enabledTabs?.chart === true}>
+                  <MemoChartView
+                    title={`${modePrefix || "LTE"} CHART`}
+                    categories={isWifiTab ? wifiCpkCategories : lteCpkCategories}
+                    rows={dataOnly}
+                    minRow={minRow}
+                    maxRow={maxRow}
+                    getHeadersForTab={getHeadersForTab}
+                    isMetaHeader={isMetaHeader}
+                    onImportClick={handleOpenImportFile}
+                    onImportFolderClick={handleOpenImportFolder}
+                    itemRules={activeItemRules}
+                    dateRangeFilterNode={sharedDateRangeFilter}
+                  />
+                </KeepAliveTab>
 
-                {/* CPK View (mounted only when active) */}
-                {isCpkTab && (
-                  <div className="flex-1 flex flex-col min-h-0 h-full">
-                    <CpkView
-                      title={`${modePrefix || "LTE"} CPK`}
-                      categories={isWifiTab ? wifiCpkCategories : lteCpkCategories}
-                      rows={dataOnly}
-                      yieldRows={
-                        passFailStatusFilter === "WITHIN_2" || passFailStatusFilter === "WITHIN_3"
-                          ? withinLimitBaseRows
-                          : filteredBaseRows
-                      }
-                      stationLabel={
-                        isWifiTab
-                          ? "WIFI"
-                          : modePrefix && modePrefix.trim().toUpperCase() !== "LTE"
-                          ? modePrefix.trim()
-                          : "CELL"
-                      }
-                      isRowPassing={(row) => isRowPassing(row, getHeadersForTab(effectiveTab))}
-                      minRow={minRow}
-                      maxRow={maxRow}
-                      getHeadersForTab={getHeadersForTab}
-                      isMetaHeader={isMetaHeader}
-                      onImportClick={() => fileInputRef.current?.click()}
-                      onImportFolderClick={() => directFolderInputRef.current?.click()}
-                      itemRules={activeItemRules}
-                      selectedGoldenSns={selectedGoldenSns}
-                      onToggleGoldenSn={handleToggleGoldenSn}
-                      dateRangeFilterNode={sharedDateRangeFilter}
-                    />
-                  </div>
-                )}
+                {/* CPK View (lazily mounted, kept alive when hidden, auto-refreshes if DATA changes) */}
+                <KeepAliveTab active={isCpkTab} enabled={activeConfig.enabledTabs?.cpk === true}>
+                  <MemoCpkView
+                    title={`${modePrefix || "LTE"} CPK`}
+                    categories={isWifiTab ? wifiCpkCategories : lteCpkCategories}
+                    rows={dataOnly}
+                    yieldRows={
+                      passFailStatusFilter === "WITHIN_2" || passFailStatusFilter === "WITHIN_3"
+                        ? withinLimitBaseRows
+                        : filteredBaseRows
+                    }
+                    stationLabel={
+                      isWifiTab
+                        ? "WIFI"
+                        : modePrefix && modePrefix.trim().toUpperCase() !== "LTE"
+                        ? modePrefix.trim()
+                        : "CELL"
+                    }
+                    isRowPassing={handleIsRowPassingForCpk}
+                    minRow={minRow}
+                    maxRow={maxRow}
+                    getHeadersForTab={getHeadersForTab}
+                    isMetaHeader={isMetaHeader}
+                    onImportClick={handleOpenImportFile}
+                    onImportFolderClick={handleOpenImportFolder}
+                    itemRules={activeItemRules}
+                    selectedGoldenSns={selectedGoldenSns}
+                    onToggleGoldenSn={handleToggleGoldenSn}
+                    dateRangeFilterNode={sharedDateRangeFilter}
+                  />
+                </KeepAliveTab>
 
-                {/* Compare View (mounted only when active) */}
-                {isCompareTab && (
-                  <div className="flex-1 flex flex-col min-h-0 h-full">
-                    <CompareView
-                      title={`${modePrefix || "LTE"} Compare`}
-                      categories={isWifiTab ? wifiCpkCategories : lteCpkCategories}
-                      headers={isWifiTab ? wifiHeaders : headers}
-                      rows={dataOnly}
-                      minRow={minRow}
-                      maxRow={maxRow}
-                      getHeadersForTab={getHeadersForTab}
-                      isMetaHeader={isMetaHeader}
-                      onImportClick={() => fileInputRef.current?.click()}
-                      onLoadDemoData={undefined}
-                      itemRules={activeItemRules}
-                      modePrefix={modePrefix || (isWifiTab ? "WIFI" : "LTE")}
-                      isWifiTab={isWifiTab}
-                      dateRangeFilterNode={sharedDateRangeFilter}
-                    />
-                  </div>
-                )}
+                {/* Compare View (lazily mounted, kept alive when hidden, auto-refreshes if DATA changes) */}
+                <KeepAliveTab active={isCompareTab} enabled={activeConfig.enabledTabs?.compare === true}>
+                  <MemoCompareView
+                    title={`${modePrefix || "LTE"} Compare`}
+                    categories={isWifiTab ? wifiCpkCategories : lteCpkCategories}
+                    headers={isWifiTab ? wifiHeaders : headers}
+                    rows={dataOnly}
+                    minRow={minRow}
+                    maxRow={maxRow}
+                    getHeadersForTab={getHeadersForTab}
+                    isMetaHeader={isMetaHeader}
+                    onImportClick={handleOpenImportFile}
+                    onLoadDemoData={undefined}
+                    itemRules={activeItemRules}
+                    modePrefix={modePrefix || (isWifiTab ? "WIFI" : "LTE")}
+                    isWifiTab={isWifiTab}
+                    dateRangeFilterNode={sharedDateRangeFilter}
+                  />
+                </KeepAliveTab>
 
-                {/* Plot View (mounted only when active) */}
-                {isGrrTab && (
-                  <div className="flex-1 flex flex-col min-h-0 h-full">
-                    <GrrView
-                      title={`${modePrefix || "LTE"} Plot`}
-                      categories={isWifiTab ? wifiCpkCategories : lteCpkCategories}
-                      rows={dataOnly}
-                      minRow={minRow}
-                      maxRow={maxRow}
-                      getHeadersForTab={getHeadersForTab}
-                      isMetaHeader={isMetaHeader}
-                      onImportClick={() => fileInputRef.current?.click()}
-                      onImportFolderClick={() => directFolderInputRef.current?.click()}
-                      itemRules={activeItemRules}
-                      modePrefix={modePrefix || (isWifiTab ? "WIFI" : "LTE")}
-                      isWifiTab={isWifiTab}
-                      sortByFreq={sortByFreq}
-                      dateRangeFilterNode={sharedDateRangeFilter}
-                    />
-                  </div>
-                )}
+                {/* Plot View (lazily mounted, kept alive when hidden, auto-refreshes if DATA changes) */}
+                <KeepAliveTab active={isGrrTab} enabled={activeConfig.enabledTabs?.grr === true}>
+                  <MemoGrrView
+                    title={`${modePrefix || "LTE"} Plot`}
+                    categories={isWifiTab ? wifiCpkCategories : lteCpkCategories}
+                    rows={dataOnly}
+                    minRow={minRow}
+                    maxRow={maxRow}
+                    getHeadersForTab={getHeadersForTab}
+                    isMetaHeader={isMetaHeader}
+                    onImportClick={handleOpenImportFile}
+                    onImportFolderClick={handleOpenImportFolder}
+                    itemRules={activeItemRules}
+                    modePrefix={modePrefix || (isWifiTab ? "WIFI" : "LTE")}
+                    isWifiTab={isWifiTab}
+                    sortByFreq={sortByFreq}
+                    dateRangeFilterNode={sharedDateRangeFilter}
+                  />
+                </KeepAliveTab>
 
-                {/* Golden View (mounted only when active) */}
-                {isGoldenTab && (
-                  <div className="flex-1 flex flex-col min-h-0 h-full">
-                    <GoldenView
-                      title={`${modePrefix || "LTE"} Golden 推薦分析`}
-                      categories={isWifiTab ? wifiCpkCategories : lteCpkCategories}
-                      headers={isWifiTab ? wifiHeaders : headers}
-                      rows={dataOnly}
-                      minRow={minRow}
-                      maxRow={maxRow}
-                      getHeadersForTab={getHeadersForTab}
-                      isMetaHeader={isMetaHeader}
-                      onImportClick={() => fileInputRef.current?.click()}
-                      onImportFolderClick={() => directFolderInputRef.current?.click()}
-                      itemRules={activeItemRules}
-                      modePrefix={modePrefix || (isWifiTab ? "WIFI" : "LTE")}
-                      isWifiTab={isWifiTab}
-                      selectedGoldenSns={selectedGoldenSns}
-                      onToggleGoldenSn={handleToggleGoldenSn}
-                      onClearGoldenSns={handleClearGoldenSns}
-                      dateRangeFilterNode={sharedDateRangeFilter}
-                    />
-                  </div>
-                )}
+                {/* Golden View (lazily mounted, kept alive when hidden, auto-refreshes if DATA changes) */}
+                <KeepAliveTab active={isGoldenTab} enabled={activeConfig.enabledTabs?.golden === true}>
+                  <MemoGoldenView
+                    title={`${modePrefix || "LTE"} Golden 推薦分析`}
+                    categories={isWifiTab ? wifiCpkCategories : lteCpkCategories}
+                    headers={isWifiTab ? wifiHeaders : headers}
+                    rows={dataOnly}
+                    minRow={minRow}
+                    maxRow={maxRow}
+                    getHeadersForTab={getHeadersForTab}
+                    isMetaHeader={isMetaHeader}
+                    onImportClick={handleOpenImportFile}
+                    onImportFolderClick={handleOpenImportFolder}
+                    itemRules={activeItemRules}
+                    modePrefix={modePrefix || (isWifiTab ? "WIFI" : "LTE")}
+                    isWifiTab={isWifiTab}
+                    selectedGoldenSns={selectedGoldenSns}
+                    onToggleGoldenSn={handleToggleGoldenSn}
+                    onClearGoldenSns={handleClearGoldenSns}
+                    dateRangeFilterNode={sharedDateRangeFilter}
+                  />
+                </KeepAliveTab>
 
-                {/* DATA View (mounted only when active) */}
-                {isDataTab && (
-                  <div className="flex-1 flex flex-col min-h-0 h-full">
+                {/* DATA View (kept alive when hidden so returning to DATA is instant) */}
+                <KeepAliveTab active={isDataTab}>
                     {/* DATA Sub-View Selector Toolbar */}
                     {(() => {
                       const activeCfg = isWifiTab ? wifiConfig : lteConfig;
@@ -3943,13 +4085,30 @@ export default function App() {
                       const p = (modePrefix || (isWifiTab ? "WIFI" : "LTE")).trim();
                       const prefixStr = showPrefix ? `${p} ` : "";
                       const currentThresholdsMap = isWifiTab ? wifiThresholds : lteThresholds;
+                      const currentThresholdMaxsMap = isWifiTab ? wifiThresholdMaxs : lteThresholdMaxs;
+                      const currentThresholdOpsMap = isWifiTab ? wifiThresholdOps : lteThresholdOps;
                       const activeThresholdCount = currentSubTabs.reduce((acc, st) => {
                         const key = `${p} ${st.name}`;
                         const val =
                           (currentThresholdsMap as any)[key] ??
                           (currentThresholdsMap as any)[st.name] ??
                           "";
-                        return acc + (val !== "" && val !== undefined && val !== null ? 1 : 0);
+                        const maxVal =
+                          (currentThresholdMaxsMap as any)[key] ??
+                          (currentThresholdMaxsMap as any)[st.name] ??
+                          "";
+                        const defaultOp: ThresholdOp = st.name.toUpperCase().includes("RX") ? "<=" : ">=";
+                        const op: ThresholdOp =
+                          (currentThresholdOpsMap as any)[key] ??
+                          (currentThresholdOpsMap as any)[st.name] ??
+                          defaultOp;
+                        const isRangeOp = op === "between" || op === "not_between";
+                        const isActive =
+                          val !== "" &&
+                          val !== undefined &&
+                          val !== null &&
+                          (!isRangeOp || (maxVal !== "" && maxVal !== undefined && maxVal !== null));
+                        return acc + (isActive ? 1 : 0);
                       }, 0);
 
                       const hasActiveFilters =
@@ -3969,8 +4128,10 @@ export default function App() {
                         });
                         if (isWifiTab) {
                           setWifiThresholds((prev) => ({ ...prev, ...resetMap }));
+                          setWifiThresholdMaxs((prev) => ({ ...prev, ...resetMap }));
                         } else {
                           setLteThresholds((prev) => ({ ...prev, ...resetMap }));
+                          setLteThresholdMaxs((prev) => ({ ...prev, ...resetMap }));
                         }
                       };
 
@@ -4265,12 +4426,17 @@ export default function App() {
                                   (isWifiTab
                                     ? (wifiThresholds as any)[key] ?? (wifiThresholds as any)[st.name]
                                     : (lteThresholds as any)[key] ?? (lteThresholds as any)[st.name]) ?? "";
+                                const currentMaxVal =
+                                  (isWifiTab
+                                    ? (wifiThresholdMaxs as any)[key] ?? (wifiThresholdMaxs as any)[st.name]
+                                    : (lteThresholdMaxs as any)[key] ?? (lteThresholdMaxs as any)[st.name]) ?? "";
                                 const defaultOp: ThresholdOp = st.name.toUpperCase().includes("RX") ? "<=" : ">=";
                                 const currentOp: ThresholdOp =
                                   (isWifiTab
                                     ? (wifiThresholdOps as any)[key] ?? (wifiThresholdOps as any)[st.name]
                                     : (lteThresholdOps as any)[key] ?? (lteThresholdOps as any)[st.name]) ?? defaultOp;
-                                const isFilled = currentVal !== "";
+                                const isRangeOp = currentOp === "between" || currentOp === "not_between";
+                                const isFilled = currentVal !== "" || (isRangeOp && currentMaxVal !== "");
 
                                 return (
                                   <div
@@ -4301,38 +4467,80 @@ export default function App() {
                                         }
                                       }}
                                       className="h-full px-1 text-xs font-semibold bg-transparent text-slate-700 border-r border-slate-200 focus:outline-none focus:bg-blue-50/50 cursor-pointer"
-                                      title={`選擇 ${st.name} 比較條件：大於等於(≥)、大於(>)、小於等於(≤)、小於(<) 或 等於(=)`}
+                                      title={`選擇 ${st.name} 比較條件：大於等於(≥)、大於(>)、小於等於(≤)、小於(<)、等於(=)、介於 或 不介於`}
                                     >
                                       <option value=">=">≥</option>
                                       <option value=">">&gt;</option>
                                       <option value="<=">≤</option>
                                       <option value="<">&lt;</option>
                                       <option value="=">=</option>
+                                      <option value="between">介於</option>
+                                      <option value="not_between">不介於</option>
                                     </select>
-                                    <input
-                                      type="number"
-                                      step="any"
-                                      placeholder="門檻值"
-                                      value={currentVal}
-                                      onChange={(e) => {
-                                        const val = e.target.value;
-                                        if (isWifiTab) {
-                                          setWifiThresholds((prev) => ({ ...prev, [key]: val, [st.name]: val }));
-                                        } else {
-                                          setLteThresholds((prev) => ({ ...prev, [key]: val, [st.name]: val }));
-                                        }
-                                      }}
-                                      className="w-16 h-full px-1.5 text-xs bg-transparent text-slate-800 tabular-nums focus:outline-none placeholder:text-slate-400"
-                                      title={`過濾此機台所有資料，若 ${st.name} 測項未滿足「${currentOp} 門檻值」則排除`}
-                                    />
+                                    {isRangeOp ? (
+                                      <div className="inline-flex items-center h-full">
+                                        <input
+                                          type="number"
+                                          step="any"
+                                          placeholder="下限"
+                                          value={currentVal}
+                                          onChange={(e) => {
+                                            const val = e.target.value;
+                                            if (isWifiTab) {
+                                              setWifiThresholds((prev) => ({ ...prev, [key]: val, [st.name]: val }));
+                                            } else {
+                                              setLteThresholds((prev) => ({ ...prev, [key]: val, [st.name]: val }));
+                                            }
+                                          }}
+                                          className="w-14 h-full px-1.5 text-xs bg-transparent text-slate-800 tabular-nums focus:outline-none placeholder:text-slate-400"
+                                          title={`過濾此機台所有資料，設定 ${st.name} ${currentOp === "between" ? "介於" : "不介於"} 範圍的下限值`}
+                                        />
+                                        <span className="text-xs text-slate-400 select-none px-0.5">~</span>
+                                        <input
+                                          type="number"
+                                          step="any"
+                                          placeholder="上限"
+                                          value={currentMaxVal}
+                                          onChange={(e) => {
+                                            const val = e.target.value;
+                                            if (isWifiTab) {
+                                              setWifiThresholdMaxs((prev) => ({ ...prev, [key]: val, [st.name]: val }));
+                                            } else {
+                                              setLteThresholdMaxs((prev) => ({ ...prev, [key]: val, [st.name]: val }));
+                                            }
+                                          }}
+                                          className="w-14 h-full px-1.5 text-xs bg-transparent text-slate-800 tabular-nums focus:outline-none placeholder:text-slate-400"
+                                          title={`過濾此機台所有資料，設定 ${st.name} ${currentOp === "between" ? "介於" : "不介於"} 範圍的上限值`}
+                                        />
+                                      </div>
+                                    ) : (
+                                      <input
+                                        type="number"
+                                        step="any"
+                                        placeholder="門檻值"
+                                        value={currentVal}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          if (isWifiTab) {
+                                            setWifiThresholds((prev) => ({ ...prev, [key]: val, [st.name]: val }));
+                                          } else {
+                                            setLteThresholds((prev) => ({ ...prev, [key]: val, [st.name]: val }));
+                                          }
+                                        }}
+                                        className="w-16 h-full px-1.5 text-xs bg-transparent text-slate-800 tabular-nums focus:outline-none placeholder:text-slate-400"
+                                        title={`過濾此機台所有資料，若 ${st.name} 測項未滿足「${currentOp} 門檻值」則排除`}
+                                      />
+                                    )}
                                     {isFilled && (
                                       <button
                                         type="button"
                                         onClick={() => {
                                           if (isWifiTab) {
                                             setWifiThresholds((prev) => ({ ...prev, [key]: "", [st.name]: "" }));
+                                            setWifiThresholdMaxs((prev) => ({ ...prev, [key]: "", [st.name]: "" }));
                                           } else {
                                             setLteThresholds((prev) => ({ ...prev, [key]: "", [st.name]: "" }));
+                                            setLteThresholdMaxs((prev) => ({ ...prev, [key]: "", [st.name]: "" }));
                                           }
                                         }}
                                         className="h-full px-1 text-slate-400 hover:text-rose-600 transition-colors cursor-pointer flex items-center"
@@ -4506,8 +4714,7 @@ export default function App() {
                   </tbody>
                 </table>
               </div>
-            </div>
-                )}
+                </KeepAliveTab>
               </>
             );
           })()}
