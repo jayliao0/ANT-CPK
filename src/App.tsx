@@ -2963,7 +2963,7 @@ export default function App() {
       saveLteFullConfig(updatedLte);
     }
 
-    const excelOnly = Boolean(autoCfg.excelOnly);
+    const excelOnly = autoCfg.includeCsv === false;
     const filteredBySub = (
       autoCfg.includeSubfolders !== false
         ? allExcel
@@ -3017,7 +3017,7 @@ export default function App() {
 
       const skipDup = autoCfg.skipDuplicates !== false;
       const includeSubs = autoCfg.includeSubfolders !== false;
-      const excelOnly = Boolean(autoCfg.excelOnly);
+      const excelOnly = autoCfg.includeCsv === false;
       const fileTypeLabel = excelOnly ? "Excel (.xlsx/.xls)" : "Excel / CSV";
       const known = importedFileFingerprintsRef.current[modeKey];
       const knownRelPaths = importedRelativePathsRef.current[modeKey];
@@ -3256,6 +3256,7 @@ export default function App() {
     activeConfig.autoFolder?.enabled,
     activeConfig.autoFolder?.autoPollSeconds,
     activeConfig.autoFolder?.includeSubfolders,
+    activeConfig.autoFolder?.includeCsv,
     activeConfig.autoFolder?.excelOnly,
     activeConfig.autoFolder?.skipDuplicates,
     handleAutoReadFolder,

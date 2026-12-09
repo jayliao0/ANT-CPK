@@ -1995,15 +1995,20 @@ export default function LteSettingView({
 
               <label
                 className="flex items-center gap-1.5 cursor-pointer select-none pt-2"
-                title="勾選後僅讀取 .xlsx / .xls 檔，略過資料夾內所有 .csv 檔以大幅加速掃描"
+                title="勾選時會同時讀取 .xlsx / .xls / .csv 檔（略過其他非表格檔案）；取消勾選則僅讀取 .xlsx / .xls"
               >
                 <input
                   type="checkbox"
-                  checked={Boolean(localConfig.autoFolder?.excelOnly)}
-                  onChange={(e) => handleAutoFolderChange({ excelOnly: e.target.checked })}
+                  checked={localConfig.autoFolder?.includeCsv !== false}
+                  onChange={(e) =>
+                    handleAutoFolderChange({
+                      includeCsv: e.target.checked,
+                      excelOnly: !e.target.checked,
+                    })
+                  }
                   className="w-3.5 h-3.5 text-blue-600 rounded border-gray-300 accent-blue-600 cursor-pointer"
                 />
-                <span>僅讀取 Excel（略過 CSV）</span>
+                <span>包含 CSV 檔（Excel + CSV）</span>
               </label>
 
               <label className="flex items-center gap-1.5 cursor-pointer select-none pt-2">

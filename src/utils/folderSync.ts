@@ -21,6 +21,7 @@ export interface AutoFolderConfig {
   enabled: boolean;
   folderPath: string;
   includeSubfolders?: boolean;
+  includeCsv?: boolean;
   excelOnly?: boolean;
   skipDuplicates?: boolean;
   autoPollSeconds?: number;
@@ -30,6 +31,7 @@ export const defaultAutoFolderConfig: AutoFolderConfig = {
   enabled: false,
   folderPath: "",
   includeSubfolders: true,
+  includeCsv: true,
   excelOnly: false,
   skipDuplicates: true,
   autoPollSeconds: 0,
