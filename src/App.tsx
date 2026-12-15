@@ -71,7 +71,6 @@ import {
   setCachedFolderFiles,
   clearDirectoryHandle,
   getFileFingerprint,
-  isExcelOnlyFilename,
   isExcelOrCsvFilename,
   extractExcelFilesFromDataTransfer,
 } from "./utils/folderSync";
@@ -205,7 +204,9 @@ export default function App() {
   const [wifiSelectedPhases, setWifiSelectedPhases] = useState<string[]>([]);
   const [lteLatestOnly, setLteLatestOnly] = useState<boolean>(true);
   const [wifiLatestOnly, setWifiLatestOnly] = useState<boolean>(true);
-  const [passFailStatusFilter, setPassFailStatusFilter] = useState<"ALL" | "PASS" | "FAIL_1" | "WITHIN_2" | "WITHIN_3">("WITHIN_3");
+  const [passFailStatusFilter, setPassFailStatusFilter] = useState<
+    "ALL" | "PASS" | "FAIL_1" | "FAIL_2" | "FAIL_3" | "WITHIN_2" | "WITHIN_3"
+  >("WITHIN_3");
   const [showThresholdBar, setShowThresholdBar] = useState<boolean>(true);
 
   // Selected Golden Sample SNs for CPK reference line drawing
@@ -1431,7 +1432,12 @@ export default function App() {
         : filteredBaseRows;
 
     // 1. 先進行「結果判定」篩選
-    if (passFailStatusFilter === "FAIL_1") {
+    if (
+      passFailStatusFilter === "FAIL_1" ||
+      passFailStatusFilter === "FAIL_2" ||
+      passFailStatusFilter === "FAIL_3"
+    ) {
+      const minFails = passFailStatusFilter === "FAIL_3" ? 3 : passFailStatusFilter === "FAIL_2" ? 2 : 1;
       const checkHeaders = getHeadersForTab(effectiveTab);
       const allRowsBySn = new Map<string, { row: TableRow; idx: number; timeVal: number }[]>();
       const failCountBySn = new Map<string, number>();
@@ -1455,7 +1461,7 @@ export default function App() {
 
       const collected: TableRow[] = [];
       const entries = Array.from(allRowsBySn.entries()).filter(
-        ([sn]) => (failCountBySn.get(sn) || 0) >= 1
+        ([sn]) => (failCountBySn.get(sn) || 0) >= minFails
       );
       entries.forEach(([, list]) => {
         list.sort((a, b) => (a.timeVal !== b.timeVal ? a.timeVal - b.timeVal : a.idx - b.idx));
@@ -1603,6 +1609,16 @@ export default function App() {
         {passFailStatusFilter === "FAIL_1" && (
           <span className="text-amber-800 font-semibold ml-1 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-400">
             (已篩選: 1次以上 Fail 機台，含 PASS/FAIL 全量測資料)
+          </span>
+        )}
+        {passFailStatusFilter === "FAIL_2" && (
+          <span className="text-orange-800 font-semibold ml-1 bg-orange-50 px-1.5 py-0.5 rounded border border-orange-400">
+            (已篩選: 2次以上 Fail 機台，含 PASS/FAIL 全量測資料)
+          </span>
+        )}
+        {passFailStatusFilter === "FAIL_3" && (
+          <span className="text-rose-800 font-semibold ml-1 bg-rose-50 px-1.5 py-0.5 rounded border border-rose-400">
+            (已篩選: 3次以上 Fail 機台，含 PASS/FAIL 全量測資料)
           </span>
         )}
         {passFailStatusFilter === "WITHIN_2" && (
@@ -2452,8 +2468,8 @@ export default function App() {
         }
       };
 
-      // 多執行緒 Web Worker Pool 併發解析 (Batch Size: 16)
-      const BATCH_SIZE = 16;
+      // 多執行緒 Web Worker Pool 併發解析 (Batch Size: 24)
+      const BATCH_SIZE = 24;
       for (let i = 0; i < files.length; i += BATCH_SIZE) {
         const batch = files.slice(i, i + BATCH_SIZE);
         setImportProgress({
@@ -2860,16 +2876,14 @@ export default function App() {
       saveLteFullConfig(updatedLte);
     }
 
-    const excelOnly = autoCfg.includeCsv === false;
-    const filteredBySub = (
+    const filteredBySub =
       autoCfg.includeSubfolders !== false
         ? allExcel
         : allExcel.filter((f) => {
             const rel = (f as any).webkitRelativePath as string | undefined;
             if (!rel) return true;
             return rel.split("/").filter(Boolean).length <= 2;
-          })
-    ).filter((f) => (excelOnly ? isExcelOnlyFilename(f.name) : true));
+          });
 
     const skipDup = autoCfg.skipDuplicates !== false;
     const known = importedFileFingerprintsRef.current[modeKey];
@@ -2881,7 +2895,7 @@ export default function App() {
       setImportNoticeActionSetting(false);
       setImportNotice(
         filteredBySub.length === 0
-          ? `資料夾「${folderName}」內找不到 ${excelOnly ? "Excel (.xlsx/.xls)" : "Excel / CSV"} 檔案。`
+          ? `資料夾「${folderName}」內找不到 Excel / CSV 檔案。`
           : `資料夾「${folderName}」內共 ${filteredBySub.length} 個檔案，已全數匯入過（無新檔案）。如需重新匯入，請點擊「清空數據」或於 Setting 取消勾選「自動略過已匯入過的相同檔案」。`
       );
       setTimeout(() => setImportNotice(""), 6000);
@@ -2914,8 +2928,7 @@ export default function App() {
 
       const skipDup = autoCfg.skipDuplicates !== false;
       const includeSubs = autoCfg.includeSubfolders !== false;
-      const excelOnly = autoCfg.includeCsv === false;
-      const fileTypeLabel = excelOnly ? "Excel (.xlsx/.xls)" : "Excel / CSV";
+      const fileTypeLabel = "Excel / CSV";
       const known = importedFileFingerprintsRef.current[modeKey];
       const knownRelPaths = importedRelativePathsRef.current[modeKey];
 
@@ -2927,13 +2940,16 @@ export default function App() {
 
       const formatProgressLabel = (info: {
         phase: "listing" | "reading";
+        scannedDirs: number;
         foundFiles: number;
         loadedFiles: number;
         skippedKnown: number;
       }) => {
         if (info.phase === "listing") {
           const totalFound = info.foundFiles + info.skippedKnown;
-          return totalFound > 0 ? `掃描中 (${totalFound})` : "掃描目錄中...";
+          return totalFound > 0
+            ? `掃描中 (${info.scannedDirs} 夾 / ${totalFound} 檔)`
+            : `掃描目錄 (${info.scannedDirs} 夾)...`;
         }
         return `讀取中 (${info.loadedFiles}/${info.foundFiles})`;
       };
@@ -2961,7 +2977,6 @@ export default function App() {
             const { files: folderFiles, skippedKnown } =
               await readExcelFilesFromDirectoryHandle(handle, {
                 includeSubfolders: includeSubs,
-                excelOnly,
                 skipRelativePaths: skipDup ? knownRelPaths : undefined,
                 onProgress: (info) => {
                   if (!silent) {
@@ -3016,9 +3031,7 @@ export default function App() {
         // 2. 嘗試讀取備援快取的資料夾檔案 (iframe 或不支援 showDirectoryPicker 環境)
         const cached = getCachedFolderFiles(modeKey, includeSubs);
         if (cached && cached.files.length > 0) {
-          const cachedMatched = excelOnly
-            ? cached.files.filter((f) => isExcelOnlyFilename(f.name))
-            : cached.files;
+          const cachedMatched = cached.files;
           const filesToImport = skipDup
             ? cachedMatched.filter((f) => !known.has(getFileFingerprint(f)))
             : cachedMatched;
@@ -3080,7 +3093,6 @@ export default function App() {
           const { files: folderFiles, skippedKnown } =
             await readExcelFilesFromDirectoryHandle(pickRes.handle, {
               includeSubfolders: includeSubs,
-              excelOnly,
               skipRelativePaths: skipDup ? knownRelPaths : undefined,
               onProgress: (info) => {
                 setScanStatusText(formatProgressLabel(info));
@@ -3153,8 +3165,6 @@ export default function App() {
     activeConfig.autoFolder?.enabled,
     activeConfig.autoFolder?.autoPollSeconds,
     activeConfig.autoFolder?.includeSubfolders,
-    activeConfig.autoFolder?.includeCsv,
-    activeConfig.autoFolder?.excelOnly,
     activeConfig.autoFolder?.skipDuplicates,
     handleAutoReadFolder,
   ]);
@@ -4143,7 +4153,14 @@ export default function App() {
                                   value={passFailStatusFilter}
                                   onChange={(e) =>
                                     setPassFailStatusFilter(
-                                      e.target.value as "ALL" | "PASS" | "FAIL_1" | "WITHIN_2" | "WITHIN_3"
+                                      e.target.value as
+                                        | "ALL"
+                                        | "PASS"
+                                        | "FAIL_1"
+                                        | "FAIL_2"
+                                        | "FAIL_3"
+                                        | "WITHIN_2"
+                                        | "WITHIN_3"
                                     )
                                   }
                                   className={`h-7 px-2 text-xs font-medium rounded-md border transition-colors cursor-pointer focus:outline-none focus:ring-1 focus:ring-blue-500 ${
@@ -4151,17 +4168,23 @@ export default function App() {
                                       ? "bg-emerald-50 border-emerald-400 text-emerald-800 font-semibold"
                                       : passFailStatusFilter === "FAIL_1"
                                       ? "bg-amber-50 border-amber-400 text-amber-900 font-semibold"
+                                      : passFailStatusFilter === "FAIL_2"
+                                      ? "bg-orange-50 border-orange-400 text-orange-900 font-semibold"
+                                      : passFailStatusFilter === "FAIL_3"
+                                      ? "bg-rose-50 border-rose-400 text-rose-900 font-semibold"
                                       : passFailStatusFilter === "WITHIN_2"
                                       ? "bg-indigo-50 border-indigo-400 text-indigo-800 font-semibold"
                                       : passFailStatusFilter === "WITHIN_3"
                                       ? "bg-sky-50 border-sky-400 text-sky-800 font-semibold"
                                       : "bg-white border-slate-300 text-slate-700 hover:border-slate-400"
                                   }`}
-                                  title="依據 DATA 分頁 Result 欄位或量測次數篩選：全部機台、僅 PASS 機台、1次以上 Fail 機台，或每台 SN 僅保留時間從舊到新前2筆/前3筆資料"
+                                  title="依據 DATA 分頁 Result 欄位或量測次數篩選：全部機台、僅 PASS 機台、1/2/3次以上 Fail 機台，或每台 SN 僅保留時間從舊到新前2筆/前3筆資料"
                                 >
                                   <option value="ALL">全部機台 (ALL)</option>
                                   <option value="PASS">僅 PASS 機台</option>
                                   <option value="FAIL_1">1次以上 Fail 的機台</option>
+                                  <option value="FAIL_2">2次以上 Fail 的機台</option>
+                                  <option value="FAIL_3">3次以上 Fail 的機台</option>
                                   <option value="WITHIN_2">量測兩次內的機台</option>
                                   <option value="WITHIN_3">量測三次內的機台</option>
                                 </select>

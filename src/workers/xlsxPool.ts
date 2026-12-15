@@ -88,7 +88,7 @@ export class XlsxWorkerPool {
     }
     const size =
       poolSize ??
-      Math.min(4, Math.max(2, typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 2 : 2));
+      Math.min(8, Math.max(2, typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4));
     try {
       for (let i = 0; i < size; i++) {
         const w = new Worker(new URL("./xlsxWorker.ts", import.meta.url), { type: "module" });
@@ -129,12 +129,15 @@ export class XlsxWorkerPool {
     return new Promise<ParsedWorkbookResult>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       try {
-        worker.postMessage({ id, buffer, metaCoords });
+        worker.postMessage({ id, buffer, metaCoords }, [buffer]);
       } catch {
         this.pending.delete(id);
         resolve(parseOnMainThread(buffer, metaCoords));
       }
     }).catch(() => {
+      if (buffer.byteLength === 0) {
+        return { sheetNames: [], sheets: {} };
+      }
       return parseOnMainThread(buffer, metaCoords);
     });
   }

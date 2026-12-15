@@ -21,8 +21,6 @@ export interface AutoFolderConfig {
   enabled: boolean;
   folderPath: string;
   includeSubfolders?: boolean;
-  includeCsv?: boolean;
-  excelOnly?: boolean;
   skipDuplicates?: boolean;
   autoPollSeconds?: number;
 }
@@ -31,21 +29,12 @@ export const defaultAutoFolderConfig: AutoFolderConfig = {
   enabled: false,
   folderPath: "",
   includeSubfolders: true,
-  includeCsv: true,
-  excelOnly: false,
   skipDuplicates: true,
   autoPollSeconds: 0,
 };
 
 const DB_NAME = "rf_auto_folder_handles_db_v1";
 const STORE_NAME = "handles";
-
-export function isExcelOnlyFilename(name: string): boolean {
-  if (!name) return false;
-  const trimmed = name.trim();
-  if (trimmed.startsWith("~$") || trimmed.startsWith(".")) return false;
-  return /\.(xlsx|xls)$/i.test(trimmed);
-}
 
 export function isExcelOrCsvFilename(name: string): boolean {
   if (!name) return false;
@@ -241,7 +230,6 @@ export interface ReadFolderProgressInfo {
 
 export interface ReadFolderOptions {
   includeSubfolders?: boolean;
-  excelOnly?: boolean;
   skipRelativePaths?: Set<string>;
   onProgress?: (info: ReadFolderProgressInfo) => void;
 }
@@ -251,18 +239,22 @@ export async function readExcelFilesFromDirectoryHandle(
   options: ReadFolderOptions = {}
 ): Promise<{ files: File[]; skippedKnown: number }> {
   const includeSubfolders = options.includeSubfolders !== false;
-  const excelOnly = Boolean(options.excelOnly);
   const skipRelativePaths = options.skipRelativePaths;
   const onProgress = options.onProgress;
-  const matchName = excelOnly ? isExcelOnlyFilename : isExcelOrCsvFilename;
 
   const dirQueue: { dir: DirectoryHandleLike; prefix: string; isRoot: boolean }[] = [
     { dir: handle, prefix: handle.name || "", isRoot: true },
   ];
+  let dirQueueHead = 0;
   const pendingFiles: { entry: FileHandleLike; relPath: string }[] = [];
+  let fileQueueHead = 0;
+  const collected: File[] = [];
   let scannedDirs = 0;
   let skippedKnown = 0;
+  let loadedCount = 0;
   let activeDirWorkers = 0;
+  let activeFileWorkers = 0;
+  let dirWalkDone = false;
   let rootError: any = null;
   let lastReportAt = 0;
 
@@ -280,12 +272,64 @@ export async function readExcelFilesFromDirectoryHandle(
     });
   };
 
-  // Phase 1: High-concurrency parallel directory traversal (24 concurrent walkers)
-  const DIR_CONCURRENCY = 24;
+  // Pipeline Phase 1 (directory traversal, 16 concurrent) + Phase 2 (getFile(), 24 concurrent)
+  // so matched Excel/CSV files start reading immediately without waiting for the entire tree scan.
+  const DIR_CONCURRENCY = 16;
+  const FILE_CONCURRENCY = 24;
+
   await new Promise<void>((resolve) => {
-    const pump = () => {
-      while (activeDirWorkers < DIR_CONCURRENCY && dirQueue.length > 0) {
-        const task = dirQueue.shift()!;
+    const maybeResolve = () => {
+      if (dirWalkDone && activeFileWorkers === 0 && fileQueueHead >= pendingFiles.length) {
+        resolve();
+      }
+    };
+
+    const pumpFiles = () => {
+      while (activeFileWorkers < FILE_CONCURRENCY && fileQueueHead < pendingFiles.length) {
+        const { entry, relPath } = pendingFiles[fileQueueHead++];
+        activeFileWorkers++;
+        (async () => {
+          try {
+            const file = await entry.getFile();
+            try {
+              Object.defineProperty(file, "_folderRelativePath", {
+                value: relPath,
+                configurable: true,
+              });
+            } catch {
+              // ignore
+            }
+            collected.push(file);
+          } catch (e) {
+            console.warn(`Failed reading file ${entry.name} from folder:`, e);
+          } finally {
+            loadedCount++;
+            activeFileWorkers--;
+            report(dirWalkDone ? "reading" : "listing", loadedCount);
+            if (fileQueueHead < pendingFiles.length) {
+              pumpFiles();
+            }
+            maybeResolve();
+          }
+        })();
+      }
+      maybeResolve();
+    };
+
+    const finishDirWalkIfDone = () => {
+      if (!dirWalkDone && activeDirWorkers === 0 && dirQueueHead >= dirQueue.length) {
+        dirWalkDone = true;
+        if (pendingFiles.length > 0 && loadedCount < pendingFiles.length) {
+          report("reading", loadedCount, true);
+        }
+        pumpFiles();
+        maybeResolve();
+      }
+    };
+
+    const pumpDirs = () => {
+      while (activeDirWorkers < DIR_CONCURRENCY && dirQueueHead < dirQueue.length) {
+        const task = dirQueue[dirQueueHead++];
         activeDirWorkers++;
         (async () => {
           try {
@@ -293,12 +337,16 @@ export async function readExcelFilesFromDirectoryHandle(
             for await (const entry of task.dir.values()) {
               const name = entry.name;
               if (entry.kind === "file") {
-                if (matchName(name)) {
+                // Strictly only read Excel (.xlsx/.xls) and CSV (.csv); skip all other file types
+                if (isExcelOrCsvFilename(name)) {
                   const relPath = task.prefix ? `${task.prefix}/${name}` : name;
                   if (skipRelativePaths && skipRelativePaths.has(relPath)) {
                     skippedKnown++;
                   } else {
                     pendingFiles.push({ entry, relPath });
+                    if (activeFileWorkers < FILE_CONCURRENCY) {
+                      pumpFiles();
+                    }
                   }
                 }
               } else if (entry.kind === "directory" && includeSubfolders) {
@@ -313,12 +361,12 @@ export async function readExcelFilesFromDirectoryHandle(
                     isRoot: false,
                   });
                   if (activeDirWorkers < DIR_CONCURRENCY) {
-                    pump();
+                    pumpDirs();
                   }
                 }
               }
             }
-            report("listing", 0);
+            report("listing", loadedCount);
           } catch (e) {
             if (task.isRoot) {
               rootError = e;
@@ -327,59 +375,21 @@ export async function readExcelFilesFromDirectoryHandle(
             }
           } finally {
             activeDirWorkers--;
-            if (dirQueue.length > 0) {
-              pump();
-            } else if (activeDirWorkers === 0) {
-              resolve();
+            if (dirQueueHead < dirQueue.length) {
+              pumpDirs();
             }
+            finishDirWalkIfDone();
           }
         })();
       }
-      if (activeDirWorkers === 0 && dirQueue.length === 0) {
-        resolve();
-      }
+      finishDirWalkIfDone();
     };
-    pump();
+
+    pumpDirs();
   });
 
   if (rootError) {
     throw rootError;
-  }
-
-  // Phase 2: High-concurrency parallel getFile() pool (64 concurrent workers) ONLY on new matched files
-  const collected: File[] = [];
-  if (pendingFiles.length > 0) {
-    report("reading", 0, true);
-    let nextIdx = 0;
-    let loadedCount = 0;
-    const FILE_CONCURRENCY = Math.min(64, pendingFiles.length);
-
-    const runFileWorker = async () => {
-      while (true) {
-        const idx = nextIdx++;
-        if (idx >= pendingFiles.length) break;
-        const { entry, relPath } = pendingFiles[idx];
-        try {
-          const file = await entry.getFile();
-          try {
-            Object.defineProperty(file, "_folderRelativePath", {
-              value: relPath,
-              configurable: true,
-            });
-          } catch {
-            // ignore
-          }
-          collected.push(file);
-        } catch (e) {
-          console.warn(`Failed reading file ${entry.name} from folder:`, e);
-        } finally {
-          loadedCount++;
-          report("reading", loadedCount);
-        }
-      }
-    };
-
-    await Promise.all(Array.from({ length: FILE_CONCURRENCY }, () => runFileWorker()));
   }
 
   collected.sort((a, b) => a.lastModified - b.lastModified || a.name.localeCompare(b.name));

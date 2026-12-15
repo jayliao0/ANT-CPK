@@ -281,53 +281,89 @@ export default function GrrView({
   const [showDailyAvgLines, setShowDailyAvgLines] = useState<boolean>(true);
   const [showConfigAvgLines, setShowConfigAvgLines] = useState<boolean>(false);
 
-  // Y-Axis Manual Scale Controls per category
+  // Y-Axis Manual Scale Controls per category (persisted in localStorage)
+  const Y_SCALE_STORAGE_KEY = "rf_plot_y_scale_v1";
   const [yScaleMap, setYScaleMap] = useState<
     Record<string, { yMin: string; yMax: string; yStep: string }>
-  >({});
+  >(() => {
+    try {
+      const saved = localStorage.getItem(Y_SCALE_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === "object") return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return {};
+  });
+
+  const persistYScaleMap = (next: Record<string, { yMin: string; yMax: string; yStep: string }>) => {
+    try {
+      localStorage.setItem(Y_SCALE_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  };
 
   const currentYScale = useMemo(() => {
     return yScaleMap[selectedCategoryId] || { yMin: "", yMax: "", yStep: "" };
   }, [yScaleMap, selectedCategoryId]);
 
   const handleYMinChange = (val: string) => {
-    setYScaleMap((prev) => ({
-      ...prev,
-      [selectedCategoryId]: {
-        yMin: val,
-        yMax: prev[selectedCategoryId]?.yMax || "",
-        yStep: prev[selectedCategoryId]?.yStep || "",
-      },
-    }));
+    setYScaleMap((prev) => {
+      const next = {
+        ...prev,
+        [selectedCategoryId]: {
+          yMin: val,
+          yMax: prev[selectedCategoryId]?.yMax || "",
+          yStep: prev[selectedCategoryId]?.yStep || "",
+        },
+      };
+      persistYScaleMap(next);
+      return next;
+    });
   };
 
   const handleYMaxChange = (val: string) => {
-    setYScaleMap((prev) => ({
-      ...prev,
-      [selectedCategoryId]: {
-        yMin: prev[selectedCategoryId]?.yMin || "",
-        yMax: val,
-        yStep: prev[selectedCategoryId]?.yStep || "",
-      },
-    }));
+    setYScaleMap((prev) => {
+      const next = {
+        ...prev,
+        [selectedCategoryId]: {
+          yMin: prev[selectedCategoryId]?.yMin || "",
+          yMax: val,
+          yStep: prev[selectedCategoryId]?.yStep || "",
+        },
+      };
+      persistYScaleMap(next);
+      return next;
+    });
   };
 
   const handleYStepChange = (val: string) => {
-    setYScaleMap((prev) => ({
-      ...prev,
-      [selectedCategoryId]: {
-        yMin: prev[selectedCategoryId]?.yMin || "",
-        yMax: prev[selectedCategoryId]?.yMax || "",
-        yStep: val,
-      },
-    }));
+    setYScaleMap((prev) => {
+      const next = {
+        ...prev,
+        [selectedCategoryId]: {
+          yMin: prev[selectedCategoryId]?.yMin || "",
+          yMax: prev[selectedCategoryId]?.yMax || "",
+          yStep: val,
+        },
+      };
+      persistYScaleMap(next);
+      return next;
+    });
   };
 
   const resetYScale = () => {
-    setYScaleMap((prev) => ({
-      ...prev,
-      [selectedCategoryId]: { yMin: "", yMax: "", yStep: "" },
-    }));
+    setYScaleMap((prev) => {
+      const next = {
+        ...prev,
+        [selectedCategoryId]: { yMin: "", yMax: "", yStep: "" },
+      };
+      persistYScaleMap(next);
+      return next;
+    });
   };
 
   // Hidden Dates & Configs state
@@ -827,31 +863,62 @@ export default function GrrView({
     let min = minFound;
     let max = maxFound;
 
-    const customMin = scaleConfig?.yMin ? parseFloat(scaleConfig.yMin) : NaN;
-    if (!isNaN(customMin)) min = customMin;
+    const customMin = scaleConfig?.yMin !== undefined && scaleConfig.yMin.trim() !== ""
+      ? parseFloat(scaleConfig.yMin)
+      : NaN;
+    const customMax = scaleConfig?.yMax !== undefined && scaleConfig.yMax.trim() !== ""
+      ? parseFloat(scaleConfig.yMax)
+      : NaN;
+    const customStepRaw = scaleConfig?.yStep !== undefined && scaleConfig.yStep.trim() !== ""
+      ? parseFloat(scaleConfig.yStep)
+      : NaN;
+    const customStep = !isNaN(customStepRaw) && customStepRaw > 0 ? customStepRaw : NaN;
 
-    const customMax = scaleConfig?.yMax ? parseFloat(scaleConfig.yMax) : NaN;
+    if (!isNaN(customMin)) min = customMin;
     if (!isNaN(customMax)) max = customMax;
 
-    if (min === max) {
-      min -= 1;
-      max += 1;
-    }
-
     if (isNaN(customMin) || isNaN(customMax)) {
-      const range = max - min;
-      const pad = range * 0.12 || 2;
+      const span = Math.max(Math.abs(max - min), 1);
+      const pad = span * 0.12 || 2;
       if (isNaN(customMin)) min = Math.floor(min - pad);
       if (isNaN(customMax)) max = Math.ceil(max + pad);
     }
 
-    const customStep = scaleConfig?.yStep ? parseFloat(scaleConfig.yStep) : NaN;
+    // Prevent inverted or zero-span axis while typing or when custom bounds cross
+    if (min >= max) {
+      if (!isNaN(customMin) && isNaN(customMax)) {
+        max = min + (!isNaN(customStep) ? customStep * 4 : 5);
+      } else if (isNaN(customMin) && !isNaN(customMax)) {
+        min = max - (!isNaN(customStep) ? customStep * 4 : 5);
+      } else {
+        max = min + (!isNaN(customStep) ? customStep : 1);
+      }
+    }
+
+    // Snap auto bounds cleanly to customStep multiples when Min/Max are left Auto
+    if (!isNaN(customStep)) {
+      if (isNaN(customMin)) {
+        min = Math.floor(min / customStep) * customStep;
+      }
+      if (isNaN(customMax)) {
+        max = Math.ceil(max / customStep) * customStep;
+      }
+    }
+
     const tickCount = 7;
     const ticks: number[] = [];
 
-    if (!isNaN(customStep) && customStep > 0) {
-      for (let v = min; v <= max + customStep * 0.001; v += customStep) {
-        ticks.push(v);
+    if (!isNaN(customStep)) {
+      const span = max - min;
+      const maxTicks = 45;
+      const safeStep = span / customStep > maxTicks ? span / maxTicks : customStep;
+      for (let i = 0; i <= maxTicks; i++) {
+        const v = min + i * safeStep;
+        if (v > max + safeStep * 0.001) break;
+        ticks.push(Math.round(v * 1e6) / 1e6);
+      }
+      if (ticks.length === 0) {
+        ticks.push(min, max);
       }
     } else {
       const step = (max - min) / (tickCount - 1);
@@ -1133,6 +1200,7 @@ export default function GrrView({
     const freqRange = freqs.length > 0 ? ` (Frequency Low -> High ${Math.min(...freqs)}–${Math.max(...freqs)} MHz)` : "";
 
     const svgWidth = marginLeft + plotWidth + marginRight;
+    const clipId = `grr-plot-clip-${isExport ? "exp" : "main"}`;
 
     return (
       <div className="relative min-w-[900px] flex flex-col items-center">
@@ -1150,6 +1218,17 @@ export default function GrrView({
               : undefined
           }
         >
+          <defs>
+            <clipPath id={clipId}>
+              <rect
+                x={marginLeft - 6}
+                y={marginTop - 6}
+                width={plotWidth + 12}
+                height={plotHeight + 12}
+              />
+            </clipPath>
+          </defs>
+
           {/* Background Grid Lines */}
           {ticks.map((tick, idx) => {
             const y = getYPos(tick);
@@ -1244,6 +1323,8 @@ export default function GrrView({
             );
           })}
 
+          {/* Clipped Plot Area (keeps zoomed Y-axis lines/dots inside chart bounds) */}
+          <g clipPath={`url(#${clipId})`}>
           {/* Lower_Limit (Red Dashed Connected Line) */}
           {(() => {
             const points: string[] = [];
@@ -1357,6 +1438,7 @@ export default function GrrView({
                 const val = targetItem.recordValues[line.id];
                 if (val === undefined || val === null) continue;
                 const yPos = getYPos(val);
+                if (yPos < marginTop - 10 || yPos > marginTop + plotHeight + 10) continue;
                 const dy = Math.abs(yPos - mouseSvgY);
                 if (dy < minYDist) {
                   minYDist = dy;
@@ -2018,6 +2100,7 @@ export default function GrrView({
               </g>
             );
           })}
+          </g>
 
           {/* X-Axis Bottom Axis Title */}
           <text
@@ -2604,47 +2687,97 @@ export default function GrrView({
             <span className="text-xs font-semibold text-gray-700 whitespace-nowrap">標示異常點 (Outlier)</span>
           </label>
         </div>
+      </div>
 
-        {/* Y-Axis Scale Inputs */}
-        <div className="flex items-center gap-2 text-xs text-gray-700 bg-gray-50 px-3 py-1.5 rounded-lg border border-gray-200">
-          <span className="font-semibold text-gray-600">Y軸控制 ({subTabLabel.replace(/^[A-Z]+\s+/, "")}):</span>
-          <label className="flex items-center gap-1">
-            <span>Min:</span>
+      {/* Prominent Y-Axis Upper/Lower Limit & Scale Bar (always directly above the chart, excluded from PPT capture) */}
+      <div className="bg-white px-4 py-2.5 rounded-xl shadow-xs border border-gray-200 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5 text-xs text-gray-700">
+          <span className="font-bold text-gray-800 flex items-center gap-1.5">
+            <span className="w-1.5 h-4 bg-blue-600 rounded-full inline-block"></span>
+            Y軸上下限 &amp; Scale ({subTabLabel.replace(/^[A-Z]+\s+/, "")}):
+          </span>
+          <label className="flex items-center gap-1.5 bg-gray-50 px-2.5 py-1 rounded-lg border border-gray-200">
+            <span className="text-gray-600 font-medium">下限 (Min):</span>
             <input
               type="number"
+              step="any"
               value={currentYScale.yMin}
               onChange={(e) => handleYMinChange(e.target.value)}
-              placeholder="Auto"
-              className="w-16 px-1.5 py-0.5 border border-gray-300 rounded bg-white text-center text-xs focus:ring-1 focus:ring-blue-500 focus:outline-hidden"
+              placeholder="自動"
+              className="w-20 px-2 py-0.5 border border-gray-300 rounded bg-white text-center text-xs font-mono focus:ring-1 focus:ring-blue-500 focus:outline-hidden"
             />
           </label>
-          <label className="flex items-center gap-1">
-            <span>Max:</span>
+          <label className="flex items-center gap-1.5 bg-gray-50 px-2.5 py-1 rounded-lg border border-gray-200">
+            <span className="text-gray-600 font-medium">上限 (Max):</span>
             <input
               type="number"
+              step="any"
               value={currentYScale.yMax}
               onChange={(e) => handleYMaxChange(e.target.value)}
-              placeholder="Auto"
-              className="w-16 px-1.5 py-0.5 border border-gray-300 rounded bg-white text-center text-xs focus:ring-1 focus:ring-blue-500 focus:outline-hidden"
+              placeholder="自動"
+              className="w-20 px-2 py-0.5 border border-gray-300 rounded bg-white text-center text-xs font-mono focus:ring-1 focus:ring-blue-500 focus:outline-hidden"
             />
           </label>
-          <label className="flex items-center gap-1">
-            <span>Step:</span>
+          <label className="flex items-center gap-1.5 bg-gray-50 px-2.5 py-1 rounded-lg border border-gray-200" title="Y 軸每一格刻度間距 (Scale / Step)">
+            <span className="text-gray-600 font-medium">Scale (刻度):</span>
             <input
               type="number"
+              step="any"
+              min="0"
               value={currentYScale.yStep}
               onChange={(e) => handleYStepChange(e.target.value)}
-              placeholder="Auto"
-              className="w-14 px-1.5 py-0.5 border border-gray-300 rounded bg-white text-center text-xs focus:ring-1 focus:ring-blue-500 focus:outline-hidden"
+              placeholder="自動"
+              className="w-20 px-2 py-0.5 border border-gray-300 rounded bg-white text-center text-xs font-mono focus:ring-1 focus:ring-blue-500 focus:outline-hidden"
             />
           </label>
+
           <button
+            type="button"
+            onClick={() => {
+              let minLsl = Infinity;
+              let maxUsl = -Infinity;
+              itemDataList.forEach((it) => {
+                if (it.lsl !== null) minLsl = Math.min(minLsl, it.lsl);
+                if (it.usl !== null) maxUsl = Math.max(maxUsl, it.usl);
+              });
+              if (minLsl !== Infinity && maxUsl !== -Infinity) {
+                const pad = Math.max(1, Math.round((maxUsl - minLsl) * 0.15));
+                const nextMin = String(Math.floor(minLsl - pad));
+                const nextMax = String(Math.ceil(maxUsl + pad));
+                setYScaleMap((prev) => {
+                  const next = {
+                    ...prev,
+                    [selectedCategoryId]: {
+                      yMin: nextMin,
+                      yMax: nextMax,
+                      yStep: prev[selectedCategoryId]?.yStep || "",
+                    },
+                  };
+                  persistYScaleMap(next);
+                  return next;
+                });
+              }
+            }}
+            title="依照此分頁的 Spec 上下限自動設定 Y 軸範圍（可避免 -999 等異常值拉開尺度）"
+            className="px-2.5 py-1 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors cursor-pointer"
+          >
+            對齊 Spec 範圍
+          </button>
+
+          <button
+            type="button"
             onClick={resetYScale}
-            title="重設 Y 軸自動刻度"
-            className="p-1 text-gray-500 hover:text-blue-600 transition-colors cursor-pointer"
+            title="重設 Y 軸為自動刻度"
+            className="flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-gray-600 bg-white hover:bg-gray-100 border border-gray-300 rounded-lg transition-colors cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
+            <span>重設自動</span>
           </button>
+        </div>
+
+        <div className="text-[11px] text-gray-500 font-mono">
+          目前範圍: {Number(yMin.toFixed(2))} ~ {Number(yMax.toFixed(2))}
+          {yTicks.length >= 2 ? `（Scale ≈ ${Number(Math.abs(yTicks[1] - yTicks[0]).toFixed(2))}）` : ""}
         </div>
       </div>
 
